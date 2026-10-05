@@ -572,25 +572,38 @@ function Epidemic:_isCoverUpActive()
   return self.coverup_selected and not self:_inspectorSpawned()
 end
 
---[[ Is the patient "still" either idle queuing or sitting on a bench
-  Typically this is used to determine if a patient can be vaccinated
-  @param patient (Patient) the patient we wish to determine if they are static.]]
-local function is_static(patient)
-  local action = patient:getCurrentAction()
-  return action.name == "queue" or action.name == "idle" or action.name == "seek_room" or
-      (action.name == "use_object" and action.object.object_type.id == "bench")
-end
-
 --[[ During a cover up every patient marked for vaccination (clicked)
- creates a call to be vaccinated by a nurse - patients must also be static
- (seated or standing queuing) ]]
+ creates a call to be vaccinated by a nurse. The patient must be somewhere
+ a nurse can reach them, whether stationary or walking along a corridor
+ (@see Patient:canBeTargetedForVaccination) ]]
 function Epidemic:markedPatientsCallForVaccination()
   for _, infected_patient in ipairs(self.infected_patients) do
     if infected_patient.marked_for_vaccination and
-        not infected_patient.reserved_for and is_static(infected_patient) then
+        not infected_patient.reserved_for and
+        infected_patient:canBeTargetedForVaccination() then
       self.world.dispatcher:callNurseForVaccination(infected_patient)
     end
   end
+end
+
+--[[ Notice a patient coming into reach while the nurse is still walking towards
+  them, and cut the walk short there so the vaccination happens at once instead
+  of at a square the patient has already left.
+
+  This is what lets a nurse who is faster than the patient catch one walking away
+  from her, rather than only meeting them where their routes happen to cross.
+  @param nurse (Nurse) the nurse walking to vaccinate the patient.]]
+local --[[persistable:vaccination_watch_for_patient]] function watchForVaccinationPatient(nurse)
+  local patient = nurse.on_call and nurse.on_call.object
+  if not patient or patient.vaccinated then
+    return
+  end
+  if not VaccinateAction.isInReach(patient, nurse) then
+    return
+  end
+  -- End the walk on the next tick, where the queued vaccination will find the
+  -- patient alongside and go ahead.
+  nurse:getCurrentAction():truncatePath()
 end
 
 --[[ In response to a vaccination call by the vaccination candidate
@@ -601,7 +614,7 @@ end
 function Epidemic:createVaccinationActions(patient,nurse)
   patient.reserved_for = nurse
   -- Check square is reachable first
-  local x,y = self:getBestVaccinationTile(nurse,patient)
+  local x, y, wait_ticks = self:getBestVaccinationTile(nurse, patient)
   -- If unreachable patient keep the call open for now
   if not x or not y then
     nurse:setCallCompleted()
@@ -615,16 +628,117 @@ function Epidemic:createVaccinationActions(patient,nurse)
     local level_config = self.world.map.level_config
     local fee = level_config.gbv.VacCost or 50
     nurse:setDynamicInfoText(_S.dynamic_info.staff.actions.vaccine)
-    nurse:setNextAction(WalkAction(x, y):setMustHappen(true):enableWalkingToVaccinate())
-    nurse:queueAction(VaccinateAction(patient, fee))
+    nurse:setNextAction(WalkAction(x, y):setMustHappen(true)
+        :enableWalkingToVaccinate():setOnTileStep(watchForVaccinationPatient))
+    nurse:queueAction(VaccinateAction(patient, fee, wait_ticks))
   end
 end
 
 
+--[[ Aim again at a patient who has moved on since the nurse set off.
+  The first target is chosen when the call is answered, which for a patient on
+  the move is regularly a square they have already left, so the nurse tries
+  again from where she now is rather than abandoning the vaccination. This
+  stops as soon as the patient stops walking, which bounds it: a walk always
+  ends.
+  @param nurse (Nurse) the nurse performing the vaccination
+  @param patient (Patient) the patient to be vaccinated
+  @return (boolean) true if the nurse set off towards the patient again.]]
+function Epidemic:reapproachVaccinationPatient(nurse, patient)
+  -- A nurse cannot vaccinate a patient who is inside a room, so there is
+  -- nothing to gain from following them in. Letting the chase carry on would
+  -- also hold the reservation, which stops any nurse being sent for the patient
+  -- once they are back out in a corridor. A patient walking through a door
+  -- still reads as walking, so this cannot be left to the walking test.
+  if patient:getRoom() then
+    return false
+  end
+
+  local x, y, wait_ticks = self:getBestVaccinationTile(nurse, patient)
+  if not x or not y then
+    return false
+  end
+  local level_config = self.world.map.level_config
+  local fee = level_config.gbv.VacCost or 50
+  nurse:setDynamicInfoText(_S.dynamic_info.staff.actions.vaccine)
+  nurse:queueAction(WalkAction(x, y):setMustHappen(true)
+      :enableWalkingToVaccinate():setOnTileStep(watchForVaccinationPatient))
+  nurse:queueAction(VaccinateAction(patient, fee, wait_ticks))
+  return true
+end
+
+--[[Find a tile on a walking patient's route that the nurse can reach before the
+  patient does, and how long the nurse would then have to wait for them.
+
+  Everything is measured in ticks rather than tiles, because a nurse flagged as
+  fast covers a tile in half the time of everybody else (@see
+  WalkAction.tileTime). A nurse is only ever patient-speed or double it:
+  Staff:updateSpeed sets "fast" for a rested consultant and "normal" or "slow"
+  otherwise, and both of those walk exactly as a patient does. Skill is not a
+  factor.
+
+  A patient-speed nurse cannot catch a patient walking away along a straight
+  route, because the distance between them never closes. No tile qualifies then,
+  nil is returned, and the caller falls back on walking up to the patient, which
+  succeeds once their walk ends. A fast nurse, or one with a shortcut, does have
+  qualifying tiles and can go on ahead and wait.
+
+  Among the qualifying tiles the one with the largest head start is chosen, being
+  the least sensitive to the timings being slightly out.
+  @param nurse (Nurse) the nurse performing the vaccination
+  @param patient (Patient) the walking patient
+  @param action (WalkAction) the current action of the walking patient
+  @return x,y (Integer,nil) the tile to meet the patient on, and wait_ticks
+  (Integer,nil) how long to wait there for the patient to arrive.]]
+function Epidemic:_getVaccinationInterceptTile(nurse, patient, action)
+  local path_x, path_y = action.path_x, action.path_y
+  local path_index = action.path_index
+  if not path_x or not path_y or not path_index then
+    return nil
+  end
+
+  -- How far along the route to consider. Each candidate costs a path search,
+  -- so this is kept short.
+  local lookahead = 8
+  local last = #path_x
+  if last > path_index + lookahead then
+    last = path_index + lookahead
+  end
+
+  local nx, ny = nurse.tile_x, nurse.tile_y
+  local nurse_tile_time = WalkAction.tileTime(nurse)
+  local patient_tile_time = WalkAction.tileTime(patient)
+  local best_x, best_y, best_wait = nil
+  local biggest_head_start = nil
+  for i = path_index + 1, last do
+    local x, y = path_x[i], path_y[i]
+    local nurse_steps = self.world:getPathDistance(nx, ny, x, y)
+    if nurse_steps then
+      -- Ticks until each of them would be standing on that tile.
+      local nurse_ticks = nurse_steps * nurse_tile_time
+      local patient_ticks = (i - path_index) * patient_tile_time
+      if nurse_ticks < patient_ticks then
+        -- The nurse gets there first, so she waits the difference out. A
+        -- patient occupies a tile for a whole tile time, so the timings need
+        -- not be exact for the check to land while they are standing there.
+        local head_start = patient_ticks - nurse_ticks
+        if not biggest_head_start or head_start > biggest_head_start then
+          biggest_head_start = head_start
+          best_x, best_y = x, y
+          best_wait = head_start
+        end
+      end
+    end
+  end
+  return best_x, best_y, best_wait
+end
+
 --[[Find the best tile to stand on to vaccinate a patient
  @param nurse (Nurse) the nurse performing the vaccination
  @param patient (Patient) the patient to be vaccinated
- @return best_x,best_y (Integer,nil) the best tiles to vaccinate from.]]
+ @return best_x,best_y (Integer,nil) the best tiles to vaccinate from, and
+ wait_ticks (Integer,nil) if the tile is one the nurse has to wait on for a
+ walking patient to reach.]]
 function Epidemic:getBestVaccinationTile(nurse, patient)
   local px, py = patient.tile_x, patient.tile_y
   -- If the patient is using a bench the best tile to use is
@@ -649,8 +763,18 @@ function Epidemic:getBestVaccinationTile(nurse, patient)
     end
   end
 
-  -- General usage tile finder, used in the other cases
-  -- when the patient isn't sitting on a bench
+  -- A walking patient is on the move, so meet them further along their route
+  -- instead of where they happen to be standing now
+  if action.name == "walk" then
+    local intercept_x, intercept_y, wait_ticks =
+      self:_getVaccinationInterceptTile(nurse, patient, action)
+    if intercept_x then
+      return intercept_x, intercept_y, wait_ticks
+    end
+  end
+
+  -- General usage tile finder, used when the patient is stationary, or is
+  -- walking without a route to intercept them on
 
   -- Location of the nurse
   local nx, ny = nurse.tile_x, nurse.tile_y

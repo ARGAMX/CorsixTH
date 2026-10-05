@@ -560,6 +560,10 @@ function Patient:goHome(reason, disease_id)
   if not self.vaccinated then
     self.world.dispatcher:dropFromQueue(self)
   end
+  -- Take off any vaccination mark as well. The epidemic makes a call for every
+  -- marked patient on each of its ticks, so a patient keeping their mark while
+  -- on their way out has nurses following them off the premises.
+  self:clearVaccinationMark()
 
   -- allow timer to end early and after going_home is set
   if self.is_emergency then
@@ -1229,6 +1233,46 @@ function Patient:setVaccinatedStatus()
   self.vaccinated = true
 end
 
+--[[ Stop this patient being a target for vaccination, taking off any mark they
+  were carrying.
+
+  Used when they leave the hospital, where a vaccination no longer makes sense
+  however they were marked. Clearing the mark matters on its own: the epidemic
+  creates a vaccination call for every marked patient on each of its ticks, so a
+  patient keeping their mark while walking out of the hospital has nurses
+  following them off the premises.
+  ]]
+function Patient:clearVaccinationMark()
+  self.marked_for_vaccination = false
+  self.vaccination_candidate = false
+  self:removeAnyEpidemicStatus()
+end
+
+--! Decide whether a nurse may be sent to vaccinate this patient.
+--!
+--! A patient can be vaccinated while stationary (idle, queuing, heading for a
+--! room, or sitting on a bench) or while walking along a corridor. In the
+--! original game a marked patient carries on as normal and is vaccinated by a
+--! nurse who intercepts them, so being on the move does not disqualify them.
+--!return true if a nurse may be sent to vaccinate this patient.
+function Patient:canBeTargetedForVaccination()
+  -- Somebody on their way out of the hospital, or dead, cannot be vaccinated
+  -- whatever they are doing. Their mark is cleared on the way out, but this
+  -- still holds should something mark them again on the way.
+  if self.going_home or self.going_to_die or self.dead then
+    return false
+  end
+  local action = self:getCurrentAction()
+  if action.name == "walk" then
+    return true
+  end
+  if action.name == "use_object" then
+    return action.object.object_type.id == "bench"
+  end
+  return action.name == "queue" or action.name == "idle" or
+      action.name == "seek_room"
+end
+
 --[[ Clear all epidemic status ]]
 function Patient:removeAnyEpidemicStatus()
   self:setMood("epidemy1","deactivate") -- vaccinated (step 4)
@@ -1306,6 +1350,17 @@ function Patient:afterLoad(old, new)
 
   if old < 213 then
     self.mood_marker = 1
+  end
+
+  if old < 268 then
+    -- A patient on their way out used to keep their vaccination mark, because
+    -- goHome dropped the call without taking the mark off. The epidemic makes a
+    -- call for every marked patient on each of its ticks, so nurses followed
+    -- them off the premises. goHome now clears the mark, but a patient already
+    -- part-way out when the game was saved does not go through it again.
+    if self.going_home then
+      self:clearVaccinationMark()
+    end
   end
 
   self:updateDynamicInfo()
