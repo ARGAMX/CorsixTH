@@ -883,7 +883,7 @@ function Epidemic:afterLoad(old, new)
     self.coverup_selected = self.coverup_in_progress
     self.coverup_in_progress = nil
   end
-  if old < 268 then
+  if old < 270 then
     --[[ The old vaccination stood the nurse still for a few ticks and then ran
       the vaccine through a callback hung off that pause. That callback is gone,
       so a game saved during the pause loads it as nil and the vaccination is

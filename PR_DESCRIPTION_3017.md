@@ -216,7 +216,13 @@ a player re-marking a leaving patient with the vaccinator tool cannot restart it
 
 ## Savegame compatibility
 
-**`SAVEGAME_VERSION` 267 → 268.**
+**`SAVEGAME_VERSION` 269 → 270.**
+
+> **Renumbered after a rebase.** This was originally written as `267 → 268`.
+> Upstream took 268 → 269 for patient-cost inflation while the branch was in
+> progress, so the bump is now `269 → 270` and both migration guards moved with
+> it. Worth flagging to a reviewer specifically: a `SAVEGAME_VERSION` bump whose
+> literal guards do **not** move with it silently skips every save in between.
 
 Auditing every persisted thing this change touches, two needed a migration:
 
@@ -254,9 +260,9 @@ Both are version-guarded and follow the shape of the existing version 66
 migration in `World:afterLoad`, which repairs the same broken invariant for
 objects in a staff room and `gameLog`s what it released.
 
-- **`Patient:afterLoad`, `old < 268`** — takes the mark off a patient who is
+- **`Patient:afterLoad`, `old < 270`** — takes the mark off a patient who is
   `going_home`.
-- **`Epidemic:afterLoad`, `old < 268`** — releases any reservation held by a nurse
+- **`Epidemic:afterLoad`, `old < 270`** — releases any reservation held by a nurse
   with no pending `VaccinateAction` for that patient, and `gameLog`s it. Only the
   patient and the reserving nurse are touched, so a nurse merely passing through a
   room while pathing is left alone.
@@ -280,7 +286,7 @@ load-time dependency is `corsixth.require("announcer")`, which the harness alias
 to plain `require`.
 
 `spec/epidemic_spec.lua` now covers the interception arithmetic, the tile
-selection, the re-approach and the version 268 migration:
+selection, the re-approach and the version 270 migration:
 
 - **`_getVaccinationInterceptTile`** - that a fast nurse gets a tile to go on
   ahead to; that a **patient-speed nurse gets nothing, because the gap never
@@ -300,7 +306,7 @@ selection, the re-approach and the version 268 migration:
   module-local. That it cuts the walk short on contact, and does nothing when the
   patient is out of reach, already vaccinated, has entered a room, or the nurse is
   no longer on a call.
-- **The version 268 migration** - that it releases a stranded reservation, and
+- **The version 270 migration** - that it releases a stranded reservation, and
   leaves alone a reservation with a vaccination still queued, an unmarked patient,
   a current-version save, and a `reserved_for` that is not a nurse. Plus that the
   two older migrations still apply.
@@ -317,7 +323,7 @@ only. And the load-order chain these specs depend on is brittle: each file
 subclasses the one before it, so a require placed wrongly fails with
 `Superclass not defined` rather than anything informative.
 
-The version 268 migration still infers "the vaccination was lost" from the absence
+The version 270 migration still infers "the vaccination was lost" from the absence
 of a pending action rather than from anything the save records. It is deliberately
 one-directional - it only ever *clears* a reservation, never sets one - so a false
 positive costs a redundant re-dispatch rather than a stuck patient.
@@ -410,7 +416,7 @@ failure, then restoring:
 | `clearVaccinationMark` keeping the mark | 4 failures |
 | the `going_home`/`going_to_die`/`dead` guard | 3 failures |
 | `goHome` no longer clearing the mark | 1 failure |
-| the whole `old < 268` patient migration | 1 failure |
+| the whole `old < 270` patient migration | 1 failure |
 | that migration off by one (`old < 267`) | 1 failure |
 | its `going_home` guard | 1 failure |
 
@@ -428,10 +434,10 @@ covers the displacement case but not live play.
 Not run: no C++ changed, so no build, no `ctest`, no `clang-format` and no
 `clang-tidy`.
 
-**Not run: a load test against a real pre-268 save.** The compatibility reasoning
+**Not run: a load test against a real pre-270 save.** The compatibility reasoning
 above is derived from reading the persist code, not from reproducing a failure.
 The cheapest real check would be to load `0.68.0_epidemic.coverup-marked.sav` and
-confirm it loads clean at version 268 — though that save predates the callback
+confirm it loads clean at version 270 — though that save predates the callback
 removal and probably has no vaccination in flight, so it would not exercise the
 reservation migration.
 

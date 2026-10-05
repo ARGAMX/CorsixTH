@@ -214,7 +214,7 @@ describe("Patient:afterLoad:", function()
   it("takes the mark off a patient leaving, from an older save", function()
     local patient = makeLoadingPatient()
 
-    patient:afterLoad(267, 268)
+    patient:afterLoad(269, 270)
 
     assert.is_false(patient.marked_for_vaccination)
     assert.is_false(patient.vaccination_candidate)
@@ -224,7 +224,7 @@ describe("Patient:afterLoad:", function()
     local patient = makeLoadingPatient()
     patient.going_home = false
 
-    patient:afterLoad(267, 268)
+    patient:afterLoad(269, 270)
 
     assert.is_true(patient.marked_for_vaccination)
   end)
@@ -232,7 +232,7 @@ describe("Patient:afterLoad:", function()
   it("leaves a patient alone when the save is already current", function()
     local patient = makeLoadingPatient()
 
-    patient:afterLoad(268, 268)
+    patient:afterLoad(270, 270)
 
     assert.is_true(patient.marked_for_vaccination)
   end)

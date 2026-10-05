@@ -1352,7 +1352,7 @@ function Patient:afterLoad(old, new)
     self.mood_marker = 1
   end
 
-  if old < 268 then
+  if old < 270 then
     -- A patient on their way out used to keep their vaccination mark, because
     -- goHome dropped the call without taking the mark off. The epidemic makes a
     -- call for every marked patient on each of its ticks, so nurses followed

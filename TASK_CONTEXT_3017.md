@@ -16,17 +16,46 @@ All of it sits on `epidemic-vaccination-bug-fixes`, which is a poor branch name
 for #3017 but is where the work accumulated. The developer is reworking this by
 hand.
 
+**Rebased onto `master` on 2026-10-05**, after #3578 merged and upstream took
+`SAVEGAME_VERSION` 268 → 269 for patient-cost inflation. Every SHA below is from
+that rebase; the pre-rebase equivalents are in the rebase log.
+
 | Commit | Concern |
 | --- | --- |
-| `855b190e` | pre-existing bug: vaccinating a patient who no longer needs it |
-| `5da71729` | pre-existing bug: nil-call checkpoint crash |
-| `433ece48` | walk mechanism: `tileTime`, `setOnTileStep`, `truncatePath` |
-| `7c067fdc` | vaccinate on contact, plus the 267 → 268 bump and the reservation migration |
-| `01aba782` | problem 1: vaccinate a walking patient, and the going-home fix |
-| `3260941d` | problem 2: any nurse may answer |
+| `6dd45a3d` | pre-existing bug: vaccinating a patient who no longer needs it |
+| `23f842f7` | pre-existing bug: nil-call checkpoint crash |
+| `82531f29` | walk mechanism: `tileTime`, `setOnTileStep`, `truncatePath` |
+| `b87de296` | vaccinate on contact, plus the 269 → 270 bump and the reservation migration |
+| `d9972202` | problem 1: vaccinate a walking patient, and the going-home fix |
+| `9728dd58` | problem 2: any nurse may answer |
+| `435eb25b` | `epidemic.lua` test coverage |
+| `5ee8c546` | the two `.md` files, the commit to strip |
 
 Split by logic, helpers before callers, and each commit was verified to lint and
 test clean **in its own right** rather than only as a final tree.
+
+### What the rebase forced, and the bug it nearly shipped
+
+The only conflict was `app.lua`: our `267 → 268` bump against upstream's
+`268 → 269`. Resolved to **270**, since 269 was taken.
+
+The dangerous part was not the conflict, it was what the bump implied. Both
+migrations are guarded by a literal `old < 268`, which after the bump would have
+meant **saves at 268 and 269 silently skipped both migrations** — the
+`reserved_for` soft-lock returning, and going-home patients keeping their mark.
+Bumping the version without moving the guards is the failure mode; the guards are
+the thing that has to travel with the number.
+
+Master's own `old < 268` guards in `hospital.lua:511` and `map.lua:967` come from
+the upstream 268 bump and must **stay** at 268. Only ours moved.
+
+**And `epidemic_spec.lua` did not catch it.** Every migration case there used a
+save from 267, which a guard of `old < 268` also accepts, so the wrong guard
+passed the whole spec. `patient_spec.lua` did catch it, because its boundary case
+used the immediately-prior version. `epidemic_spec.lua` now has an equivalent
+boundary case written as `CURRENT_VERSION - 1`, and it fails for a guard set to
+268, 269 or 271. **A migration test that only uses an ancient save does not test
+the guard.**
 
 The two documentation files are the final commit on top, which the developer
 strips before pushing. `Savegames/` is deliberately **not** committed.
@@ -355,7 +384,7 @@ on resume will have the mark cleared, which is the intended behaviour. No
 
 ## Savegame compatibility
 
-**`SAVEGAME_VERSION` 267 → 268**, comment
+**`SAVEGAME_VERSION` 269 → 270**, comment
 `-- vaccinate walking patients; drop the mark on patients leaving`.
 
 `App:checkCompatibility` accepts a save when `app_version >= save_version`, so
@@ -407,10 +436,10 @@ Both are version-guarded and follow the shape of the existing version 66
 migration in `World:afterLoad`, which repairs the same broken invariant for
 objects in a staff room and `gameLog`s what it released.
 
-**`Patient:afterLoad`, `old < 268`** — takes the vaccination mark off a patient
+**`Patient:afterLoad`, `old < 270`** — takes the vaccination mark off a patient
 who is `going_home`, since `goHome` will not run again for them.
 
-**`Epidemic:afterLoad`, `old < 268`** — walks `infected_patients` and releases any
+**`Epidemic:afterLoad`, `old < 270`** — walks `infected_patients` and releases any
 reservation held by a nurse with no pending `VaccinateAction` for that patient.
 `gameLog`s each release. Only the patient and the reserving nurse are touched, so
 a nurse merely passing through a room while pathing is left alone — the same
@@ -605,10 +634,10 @@ confirming the failure, then restoring:
 | `clearVaccinationMark` keeping the mark | 4 failures |
 | the `going_home`/`going_to_die`/`dead` guard in `canBeTargetedForVaccination` | 3 failures |
 | `goHome` no longer clearing the mark | 1 failure |
-| the whole `old < 268` patient migration | 1 failure |
+| the whole `old < 270` patient migration | 1 failure |
 | that migration off by one (`old < 267`) | 1 failure |
 | its `going_home` guard | 1 failure |
-| `epidemic.lua`: drop the `old < 268` migration | 1 failure |
+| `epidemic.lua`: drop the `old < 270` migration | 1 failure |
 | `epidemic.lua`: drop the room guard in `reapproach` | 1 failure |
 | `epidemic.lua`: allow arriving at the same tick | 1 failure |
 | `epidemic.lua`: take the first qualifying tile | 3 failures |
@@ -675,7 +704,7 @@ Both are 0.68.0 saves and load in 0.71.0. `Savegames/` should not be committed.
 
 - Lua 5.1 to 5.5 and LuaJIT compatibility: no new syntax, no version-dependent
   functions. `math.abs` and `math.min`/`math.max` are used, all long-standing.
-- **`SAVEGAME_VERSION` bumped 267 → 268**, with the two migrations above. See
+- **`SAVEGAME_VERSION` bumped 269 → 270**, with the two migrations above. See
   "Savegame compatibility" for what each persisted change needed.
 - `Patient.marked_for_vaccination` is **not initialised in the Patient
   constructor**, so it is `nil` on fresh patients. The new method tolerates that.

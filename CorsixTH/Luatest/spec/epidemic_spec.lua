@@ -143,7 +143,15 @@ local function makeNurse(x, y, speed)
   }
 end
 
-describe("Epidemic:afterLoad, version 268 reservation migration:", function()
+-- The version this branch introduces, mirroring SAVEGAME_VERSION in app.lua.
+-- The migration guard has to cover every save below it, so the boundary cases
+-- are written as CURRENT_VERSION - 1 rather than a literal that goes stale at
+-- the next bump. Every other case here uses a save from 267, which a guard of
+-- `old < 268` also accepts, so without the boundary case the migration would
+-- silently skip every save in between.
+local CURRENT_VERSION = 270
+
+describe("Epidemic:afterLoad, reservation migration:", function()
   -- The old vaccination paused the nurse and then ran the vaccine through a
   -- callback on that pause. That callback is gone, so a save taken during the
   -- pause loads it as nil and the vaccination is lost silently: the patient
@@ -174,7 +182,7 @@ describe("Epidemic:afterLoad, version 268 reservation migration:", function()
       end},
     }, {__index = Epidemic})
 
-    self_:afterLoad(old, 268)
+    self_:afterLoad(old, CURRENT_VERSION)
     return patient.reserved_for, logged
   end
 
@@ -203,9 +211,20 @@ describe("Epidemic:afterLoad, version 268 reservation migration:", function()
     assert.equals(0, #logged)
   end)
 
+  it("migrates a save from the version immediately below", function()
+    -- The boundary. Every other case here uses a much older save, so a guard
+    -- set too low still passes them all while skipping every save in between -
+    -- which is exactly what happens if SAVEGAME_VERSION moves and the guard
+    -- does not move with it.
+    local reserved, logged = migrate(CURRENT_VERSION - 1, true, false)
+
+    assert.is_nil(reserved)
+    assert.equals(1, #logged)
+  end)
+
   it("leaves a patient alone when the save is already current", function()
     -- The guard. Without it every load would drop live reservations.
-    local reserved, logged = migrate(268, true, false)
+    local reserved, logged = migrate(CURRENT_VERSION, true, false)
 
     assert.is_not_nil(reserved)
     assert.equals(0, #logged)
@@ -229,7 +248,7 @@ describe("Epidemic:afterLoad, version 268 reservation migration:", function()
         end},
     }, {__index = Epidemic})
 
-    self_:afterLoad(106, 268)
+    self_:afterLoad(106, CURRENT_VERSION)
 
     assert.is_nil(self_.level_config)
     assert.is_true(self_.coverup_selected)
