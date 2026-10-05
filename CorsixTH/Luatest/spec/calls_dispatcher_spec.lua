@@ -244,11 +244,14 @@ describe("CallsDispatcher.verifyStaffForVaccination:", function()
     assert.is_false(CallsDispatcher.verifyStaffForVaccination(patient, nurse))
   end)
 
-  it("refuses a nurse who is too far away", function()
+  it("accepts a nurse from the far side of the hospital", function()
+    -- Any nurse may answer a vaccination call; getPriorityForVaccination
+    -- decides which one, preferring the closest. A radius here meant a marked
+    -- patient was ignored whenever no nurse happened to be nearby.
     local patient = makePatient(10, 10)
-    local nurse = makeNurse(40, 10)
+    local nurse = makeNurse(80, 60)
 
-    assert.is_false(CallsDispatcher.verifyStaffForVaccination(patient, nurse))
+    assert.is_true(CallsDispatcher.verifyStaffForVaccination(patient, nurse))
   end)
 
   it("refuses a patient whose position is not known yet", function()

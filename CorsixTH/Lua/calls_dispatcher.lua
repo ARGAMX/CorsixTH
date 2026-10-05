@@ -204,13 +204,14 @@ function CallsDispatcher.verifyStaffForVaccination(patient, staff)
   -- If any of the nurse or the patient tiles are nil
   if not px or not py or not nx or not ny then return false end
 
-  local x_diff = math.abs(px - nx)
-  local y_diff = math.abs(py - ny)
-  local test_radius = 5
-
-  -- Test if the patient's room is still empty in case they are just entering
-  -- a room when they call for a staff to vaccinate them
-  return x_diff <= test_radius and y_diff <= test_radius
+  -- Any nurse in the hospital may answer, however far away. The original game
+  -- has nurses crossing the hospital for a marked patient, and a radius here
+  -- stopped the call being answered at all whenever no nurse happened to be
+  -- nearby, leaving the patient marked for the rest of the epidemic. Which
+  -- nurse goes is decided by getPriorityForVaccination, which prefers the
+  -- closest and penalises any that cannot reach the patient, so a distant nurse
+  -- is only taken when there is no nearer one.
+  return true
 end
 
 --[[ Determine which nurse has the highest priority to vaccinate a patient
