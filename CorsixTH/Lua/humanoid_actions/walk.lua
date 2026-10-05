@@ -38,6 +38,7 @@ function WalkAction:WalkAction(x, y, trimmed)
   self.truncate_only_on_high_priority = false
   self.walking_to_vaccinate = false -- Nurse walking with the intention to vaccinate
   self.is_entering = false -- Whether the walk enters a room.
+  self.on_tile_step = nil -- Optional, called after each tile stepped onto
 end
 
 function WalkAction:truncateOnHighPriority()
@@ -62,6 +63,37 @@ function WalkAction:setIsEntering(entering)
   return self
 end
 
+--! Set a function to be called after each tile the walk steps onto, with the
+--! walking humanoid as its only argument.
+--!
+--! Lets a nurse walking towards a patient who is on the move notice them coming
+--! into reach part way along, rather than only at the destination.
+--! on_next_tile_set cannot be used for this, as navigateDoor takes it over.
+--!param on_tile_step (function) Called as on_tile_step(humanoid), or nil.
+--!return (action) self, for daisy-chaining.
+function WalkAction:setOnTileStep(on_tile_step)
+  assert(on_tile_step == nil or type(on_tile_step) == "function",
+      "Invalid value for parameter 'on_tile_step'")
+
+  self.on_tile_step = on_tile_step
+  return self
+end
+
+--! Cut the remaining path back to the tile just reached, so that the walk ends
+--! there on its next tick instead of carrying on to the destination.
+--!
+--! The humanoid is not moved and nothing is unreserved, so unlike an interrupt
+--! this leaves doors, rooms and the action's own state alone.
+function WalkAction:truncatePath()
+  if not self.path_x then
+    return
+  end
+  for j = #self.path_x, self.path_index + 1, -1 do
+    self.path_x[j] = nil
+    self.path_y[j] = nil
+  end
+end
+
 local action_walk_interrupt
 action_walk_interrupt = permanent"action_walk_interrupt"( function(action, humanoid, high_priority)
   if action.truncate_only_on_high_priority and not high_priority then
@@ -70,10 +102,7 @@ action_walk_interrupt = permanent"action_walk_interrupt"( function(action, human
   end
 
   -- Truncate the remainder of the path
-  for j = #action.path_x, action.path_index + 1, -1 do
-    action.path_x[j] = nil
-    action.path_y[j] = nil
-  end
+  action:truncatePath()
   -- Unreserve any door which we had reserved unless specifically told not to.
   if not action.keep_reserved then
     local door = action.reserve_on_resume
@@ -107,6 +136,20 @@ action_walk_interrupt = permanent"action_walk_interrupt"( function(action, human
   end
 end)
 
+--! Ticks the given humanoid takes to walk a single tile.
+--!
+--! Everybody moves at the same rate apart from those flagged as fast, who cover
+--! a tile in half the time. Defined here so that anything reasoning about how
+--! long a walk will take uses the same figures as the walk itself.
+--!param humanoid (Humanoid) the humanoid to measure.
+--!return (integer) ticks per tile.
+function WalkAction.tileTime(humanoid)
+  if humanoid.speed and humanoid.speed == "fast" then
+    return 4
+  end
+  return 8
+end
+
 local flag_flip_h = 1
 
 local navigateDoor
@@ -116,12 +159,8 @@ local function action_walk_raw(humanoid, x1, y1, x2, y2, map, timer_fn)
   -- animation glitches
   -- Factor must also be able to multiply by 2 to become an integer
   -- Quantity must always be an integer
-  local factor = 1
-  local quantity = 8
-  if humanoid.speed and humanoid.speed == "fast" then
-    factor = 2
-    quantity = 4
-  end
+  local quantity = WalkAction.tileTime(humanoid)
+  local factor = 8 / quantity
 
   local anims = humanoid.walk_anims
   local world = humanoid.world
@@ -189,6 +228,9 @@ local action_walk_tick; action_walk_tick = permanent"action_walk_tick"( function
     if action.on_next_tile_set then
       action.on_next_tile_set()
     end
+    if action.on_tile_step then
+      action.on_tile_step(humanoid)
+    end
     humanoid:finishAction(action)
     return
   end
@@ -247,6 +289,9 @@ local action_walk_tick; action_walk_tick = permanent"action_walk_tick"( function
   action.path_index = path_index + 1
   if on_next_tile_set then
     on_next_tile_set()
+  end
+  if action.on_tile_step then
+    action.on_tile_step(humanoid)
   end
 end)
 
