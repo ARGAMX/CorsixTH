@@ -1,0 +1,688 @@
+# Task context — #3017, epidemic vaccination of walking patients
+
+## Status
+
+**Problems 1 and 2 implemented, validated by unit tests, and confirmed working in
+game by the developer. Committed. Problem 3 is deliberately out of scope.**
+
+The developer decided on 2026-10-05 that problem 3 — idle nurses staying in their
+rooms — is **not** to be done inside #3017. It remains open on the issue.
+
+Issue: https://github.com/CorsixTH/CorsixTH/issues/3017
+
+### Branch layout
+
+All of it sits on `epidemic-vaccination-bug-fixes`, which is a poor branch name
+for #3017 but is where the work accumulated. The developer is reworking this by
+hand.
+
+| Commit | Concern |
+| --- | --- |
+| `855b190e` | pre-existing bug: vaccinating a patient who no longer needs it |
+| `5da71729` | pre-existing bug: nil-call checkpoint crash |
+| `433ece48` | walk mechanism: `tileTime`, `setOnTileStep`, `truncatePath` |
+| `7c067fdc` | vaccinate on contact, plus the 267 → 268 bump and the reservation migration |
+| `01aba782` | problem 1: vaccinate a walking patient, and the going-home fix |
+| `3260941d` | problem 2: any nurse may answer |
+
+Split by logic, helpers before callers, and each commit was verified to lint and
+test clean **in its own right** rather than only as a final tree.
+
+The two documentation files are the final commit on top, which the developer
+strips before pushing. `Savegames/` is deliberately **not** committed.
+
+## What the issue asks for
+
+Three separate problems, all labelled `Original Feature`, `P3`, affecting
+0.66 through 0.69:
+
+| | Problem | State |
+| --- | --- | --- |
+| 1 | Nurses cannot vaccinate patients who are walking | **Done** |
+| 2 | Nurses only reach patients nearby, not across the hospital | **Done**, but limited by problem 3 |
+| 3 | Idle nurses stay in their rooms instead of becoming available | **Out of scope by decision** |
+
+## Observed Theme Hospital behaviour
+
+Recorded from the developer, who has the original game. These are the parity
+facts the implementation is built on:
+
+- A patient marked for vaccination **keeps walking normally**. Marking does not
+  change the patient's behaviour.
+- The patient **never stops when a nurse approaches**.
+- When nurse and patient end up in the **same cell**, the nurse pauses briefly
+  and the vaccination happens. It has **no effect on the patient's actions**.
+- Nurses are **available across the whole hospital**, not just nearby.
+- On starting the cover-up, **idle nurses leave their rooms**, provided those
+  rooms have no patients or queue.
+
+## The code as found
+
+`CorsixTH/Lua/entities/humanoids/staff/nurse.lua` is 56 lines and contains **no
+vaccination logic at all**. CorsixTH already has a call dispatcher that
+approximates the original: `callNurseForVaccination`,
+`verifyStaffForVaccination`, and `patient.reserved_for` as the exclusivity lock
+that stops a second nurse targeting the same patient. So the dispatcher was not
+rewritten, per the developer's steer.
+
+The gate that blocked everything was a local function in `epidemic.lua`:
+
+```lua
+local function is_static(patient)
+  local action = patient:getCurrentAction()
+  return action.name == "queue" or action.name == "idle" or action.name == "seek_room" or
+      (action.name == "use_object" and action.object.object_type.id == "bench")
+end
+```
+
+A walking patient's current action is `walk`, so `markedPatientsCallForVaccination`
+never created a call for them. No call, no nurse, no attempt.
+
+**There was no test coverage for nurses, vaccination or epidemics at all** —
+nothing in `CorsixTH/Luatest/spec/` or `CorsixTH/CppTest/` matched
+`vaccin|nurse|epidemic`.
+
+## What was implemented
+
+### 1. Walking patients can be targeted
+
+`Patient:canBeTargetedForVaccination()` in `CorsixTH/Lua/entities/humanoids/patient.lua`
+replaces the local `is_static` and accepts a walking patient.
+
+It was deliberately made a **method on Patient** rather than a local, so it is
+reachable from a spec. `Epidemic`'s constructor is far too heavy to build under
+busted (needs a hospital, world and level_config), whereas a Patient stub is
+trivial. The developer approved this refactor for testability.
+
+### 2. The nurse intercepts rather than walking to where the patient was
+
+`Epidemic:_getVaccinationInterceptTile()` in `epidemic.lua`. A nurse and a patient
+walk at the same speed unless the nurse is flagged as fast, so standing beside
+where the patient is now only works if the nurse happens to be closer than the
+route the patient is about to take. The tile is chosen further along the
+patient's remaining `WalkAction` route instead.
+
+`vaccinate.lua`'s reachability rule now accepts the **same square** as well as an
+adjacent one (`x_diff + y_diff <= 1`), matching the observed same-cell behaviour.
+Humanoids do not block each other, so the patient walks into the nurse's tile
+rather than being held up by it.
+
+#### The first attempt at this was wrong, and in-game testing caught it
+
+The first version compared **tile counts** and picked the tile minimising
+`math.abs(nurse_steps - patient_steps)`, aiming for simultaneous arrival.
+
+It never worked. For a nurse behind a patient on a straight route the two sides
+move at the same rate, so the gap is **constant** for every candidate tile:
+
+| Tile ahead | Patient steps | Nurse steps | Gap |
+| --- | --- | --- | --- |
+| +1 | 1 | 4 | 3 |
+| +2 | 2 | 5 | 3 |
+| +3 | 3 | 6 | 3 |
+
+`gap < smallest_gap` never fires again after the first candidate, so the nurse
+always targeted the tile the patient entered *next*, four tiles away. She arrived
+roughly 24 ticks late, the patient was three tiles past, and the vaccination was
+abandoned every time. In game this looked like nurses approaching patients and
+nothing happening, with no charge on the expenses screen.
+
+Two things were wrong with it: it compared tiles rather than time, and it aimed
+for *simultaneous* arrival when the nurse needs to arrive **first** and wait.
+
+#### Speed is binary, and skill is not a factor
+
+`Staff:updateSpeed` (`staff.lua:365-374`) sets fast/slow/normal from **rank and
+fatigue**, not skill: a rested consultant is "fast", and `normal` and `slow" walk
+exactly as a patient does. In `walk.lua` only "fast" changes anything, halving the
+ticks per tile. So a nurse is either patient-speed or exactly double it, and a
+fatigued consultant drops back to patient-speed.
+
+That is why the strategy is expressed in **ticks** rather than branched on speed:
+
+- patient reaches a tile `i` steps ahead after `i * patient_tile_time` ticks
+- the nurse reaches it after `nurse_steps * nurse_tile_time` ticks
+
+`WalkAction.tileTime()` is the single source of those figures, and
+`action_walk_raw` now uses it too, so the reasoning cannot drift from the walk.
+
+Among the tiles the nurse can reach strictly before the patient, the one with the
+**largest head start** is chosen, being least sensitive to the timings being
+slightly out. The wait is returned as a third value and carried on the
+`VaccinateAction`.
+
+#### What each approach covers
+
+| Approach | Covers |
+| --- | --- |
+| Per-tile reach check (below) | Nurse closing on a patient from behind, and passing head-on. Works at any speed, since it reacts to actually coming into reach. |
+| Intercept ahead and wait | Meeting where routes cross, or where a shortcut gets the nurse there first. |
+
+A patient-speed nurse **cannot** catch a patient walking away along a straight
+route — the distance never closes. That is geometry, not a bug. In that case no
+tile qualifies, `nil` is returned, and the nurse falls back on walking up to the
+patient, which succeeds once their walk ends at a bench or a queue.
+
+#### Per-tile reach check
+
+`WalkAction:setOnTileStep()` in `walk.lua`, called from `action_walk_tick` after
+each tile and on arrival. When the patient comes into reach the nurse cuts the
+walk short with `WalkAction:truncatePath()`, so the queued vaccination starts
+there and then instead of at a square the patient has already left.
+
+`on_next_tile_set` could not be used: `navigateDoor` takes it over.
+`WalkAction:truncatePath()` deliberately does not unreserve doors or touch room
+state, which is what separates it from an interrupt; `action_walk_interrupt` now
+calls it, so that loop exists in one place.
+
+The rule applied mid-walk is `VaccinateAction.isInReach()`, exposed on the class so
+that `epidemic.lua` and `vaccinate.lua` share one copy of it rather than two that
+could drift apart.
+
+### 3. Vaccinate on contact, then stand still
+
+Observed by the developer in game: the original administers the vaccine **first**
+and the nurse only then stands still for a while. The old code queued the 5-tick
+idle with `setAfterUse(perform_vaccination)`, so the whole vaccination happened
+*after* the pause, and re-checked adjacency — abandoning it if the patient had
+drifted. A patient on the move always drifts, so it always failed.
+
+The vaccination now commits immediately on contact, and the idle follows as a
+pure stand-still beat with no re-check. Queue order is preserved
+(`idle`, `checkpoint`, `answer`) so the dispatcher call still completes the same
+way.
+
+`perform_vaccination` and its `action_perform_vaccination` persistable marker
+were removed as they became unused. **Nothing references either.** Narrow
+compatibility consequence: a save with an in-flight vaccination that resumes
+under this code would no longer find that closure. Not version-guarded.
+
+### 4. Re-approach instead of giving up
+
+Observed by the developer in game: nurse and patient walking towards each other
+pass each other, the nurse arrives at the square the patient already left, and
+catches them only much later. `Epidemic:reapproachVaccinationPatient()` aims
+again from where the nurse now stands rather than abandoning and waiting to be
+re-dispatched.
+
+**This is a mitigation, not a deterministic fix.** The adjacency check still
+happens on *arrival*, so a crossing is caught far more often but not always. A
+deterministic fix needs a per-tile check inside `WalkAction`, which means a new
+`on_tile_step` hook (the existing `on_next_tile_set` is owned by `navigateDoor`
+and would be clobbered), a patient reference persisted onto the walk action, and
+sharing the adjacency predicate between two files. Deliberately not done without
+agreement.
+
+**This was a bug I introduced**, reported by the developer: a patient walking
+*through a door* still reads as `walk`, so the re-approach kept re-engaging, the
+give-up path was never reached, and the reservation was held forever. Fixed by
+bailing in `reapproachVaccinationPatient` when `patient:getRoom()` is set. The
+guard is on the **patient's** room only — a nurse passing *through* a room while
+pathing would transiently be "in" one, and bailing there would drop a chase she
+could still win.
+
+### 5. Any nurse may answer, at any distance
+
+`verifyStaffForVaccination` had a 5-tile **Chebyshev** limit, tested per axis
+(`x_diff <= 5 and y_diff <= 5`), so an 11x11 square rather than a circle.
+
+Removed entirely. The radius was never choosing between nurses —
+`getPriorityForVaccination` already scores by path distance with a `+10000`
+penalty for unreachable, so a distant nurse was never the one that would have
+been chosen unless no nearer nurse existed. The radius only suppressed the call
+in exactly the case it existed to suppress.
+
+Also added a guard that the patient **still needs vaccinating**. See below.
+
+### 6. Two pre-existing bugs found while testing
+
+Neither is caused by this work. Both were confirmed by the developer in game.
+
+**An already-vaccinated patient could be vaccinated again.** Picking a nurse up
+interrupts her queued `CallCheckPointAction` before it runs, so
+`onCheckpointCompleted` never drops the call; `interruptVaccinationActions` only
+nils `call.assigned` and `nurse.on_call`, leaving the call in `call_queue`. And
+`verifyStaffForVaccination` never checked the patient's state, so whichever nurse
+next wandered within range answered the stale call. Fixed by the
+still-needs-vaccinating guard in `verifyStaffForVaccination`.
+
+**A crash from a nil-call checkpoint.** `CallCheckPointAction`'s own constructor
+explicitly permits a nil call (`call_checkpoint.lua:27`, and the field comment
+says "or nil"), but all three consumers dereferenced it unconditionally:
+`onCheckpointCompleted`, `actionInterruptHandler`, `staffActionInterruptHandler`.
+All three now guard. The third would also have crashed on a checkpoint *starting*,
+not only being removed.
+
+### The origin of the nil call — found, and it is a second pre-existing bug
+
+`sendStaffToRoom` did its two operations in the wrong order:
+
+```lua
+staff:setNextAction(room:createEnterAction(staff))                    -- :553
+CallsDispatcher.queueCallCheckpointAction(staff, staffActionInterruptHandler)  -- :554
+```
+
+`Humanoid:setNextAction` (`humanoid.lua:615`) skips actions marked
+`must_happen`, then removes the rest from that index **downwards**, running each
+`on_remove`. A `CallCheckPointAction` only becomes `must_happen` once it has
+started, so a *pending* checkpoint is displaced and its handler runs.
+
+If the displaced checkpoint carries the **default** handler,
+`actionInterruptHandler` sets `humanoid.on_call = nil`
+(`calls_dispatcher.lua:424`). Line 554 then captures that nil, because
+`queueCallCheckpointAction` reads `humanoid.on_call` at queue time. The result is
+a checkpoint whose `call` is nil but whose `on_remove` is
+`staffActionInterruptHandler`, which dereferences it. That checkpoint then
+crashes the game the next time it is displaced in turn.
+
+The chain was therefore: a nurse finishes a vaccination call, queuing a
+checkpoint with the default handler; later she answers a room-staffing call at
+day end; `setNextAction` displaces that checkpoint and clears `on_call`; the new
+checkpoint is queued with no call; a subsequent displacement crashes.
+
+**Fixed by swapping the two lines**, so the call is captured while it is still
+set. `queueAction` appends and `setNextAction` replaces index `i`, so the
+resulting queue order is unchanged.
+
+The earlier reasoning that this could not happen was wrong in one respect: it
+assumed every checkpoint holding `staffActionInterruptHandler` came from a path
+that had just set `on_call` via `executeCall`. That holds for the checkpoint
+being *created*, but not for the checkpoint being *displaced*, which may be an
+older one.
+
+### 7. A nurse chased a cured patient out of the hospital — a regression I introduced
+
+Found by the developer in game: a patient was treated, walked out of the hospital,
+and a nurse followed them off the premises.
+
+**This is a regression from problem 1, not a pre-existing bug.** The old
+`is_static` returned false for a `walk` action, so a patient on their way out was
+never a call target at all. Making walking patients targetable is the whole point
+of problem 1, and it necessarily makes a *walking, cured* patient targetable too.
+The `is_static` check was doing two jobs: rejecting patients who were moving, and
+— by accident — rejecting patients who were leaving.
+
+Two things combined:
+
+1. `Epidemic:checkPatientsForRemoval` only drops a `going_home` patient when a
+   cover-up is **not** running:
+
+   ```lua
+   if (not self.coverup_selected and (infected_patient.going_home or infected_patient.going_to_die)) or
+       infected_patient.dead or infected_patient.tile_x == nil then
+     table.remove(self.infected_patients, i)
+   end
+   ```
+
+   That guard is **deliberate** and was left alone. It keeps patients who leave
+   during a cover-up counting towards the epidemic outcome, so the player cannot
+   trivially win by letting patients walk out. It is a scoring decision.
+
+2. `Patient:goHome` dropped the vaccination call **once**, at that moment:
+
+   ```lua
+   if not self.vaccinated then
+     self.world.dispatcher:dropFromQueue(self)
+   end
+   ```
+
+   But `marked_for_vaccination` was left set. `markedPatientsCallForVaccination`
+   runs on every epidemic tick and re-creates the call, so the nurse chase
+   restarted from scratch and repeated.
+
+The layering point: the epidemic's patient list is a **scoring** concern and
+should stay as it is; vaccination targeting is a **gameplay** concern and belongs
+in the patient layer. So the fix is here rather than in `checkPatientsForRemoval`.
+
+`Patient:clearVaccinationMark()` clears `marked_for_vaccination`,
+`vaccination_candidate` and the epidemic icons. `goHome` calls it after the
+existing `dropFromQueue`, for every reason a patient leaves — cured, evacuated,
+or walking out over prices.
+
+Clearing the mark is sufficient on its own, because `verifyStaffForVaccination`
+already rejects a patient who is no longer marked. That covers a call that was
+**already** queued at the moment the patient started leaving.
+
+`Patient:canBeTargetedForVaccination` additionally refuses outright when
+`going_home`, `going_to_die` or `dead`. That is belt-and-braces: the mark is
+cleared on the way out, but a player can still click a leaving patient with the
+vaccinator tool, since `isValidEpidemicTarget` only checks `infected and not
+marked_for_vaccination`.
+
+**Not version-guarded and savegame-visible.** A save with a patient mid-`goHome`
+on resume will have the mark cleared, which is the intended behaviour. No
+`SAVEGAME_VERSION` bump.
+
+## Savegame compatibility
+
+**`SAVEGAME_VERSION` 267 → 268**, comment
+`-- vaccinate walking patients; drop the mark on patients leaving`.
+
+`App:checkCompatibility` accepts a save when `app_version >= save_version`, so
+bumping forward rejects nothing. No `release_table` entry is needed either:
+`getReleaseData` clones the last release and substitutes the version for anything
+that is not a release version, and 267 was already not one (the table stops at
+0.70.1 = 254).
+
+### Persisted things that changed, and what each needed
+
+| Change | Persisted? | Migration needed |
+| --- | --- | --- |
+| `Patient:goHome` clears the mark | new behaviour only, but a patient already part-way out does not go through `goHome` again | **yes** — `Patient:afterLoad` |
+| removed permanent `action_perform_vaccination` | **yes**, an `IdleAction.after_use` reference | **yes** — `Epidemic:afterLoad` |
+| `VaccinateAction.wait_ticks` | new field | no — read as `if wait_ticks and wait_ticks > 0` |
+| `WalkAction.on_tile_step` | new field | no — nil-guarded at both call sites |
+| `permanent"vacc_adjacent_square"` split from its definition | key unchanged | no — existing references still resolve |
+| `VaccinateAction.isInReach`, `WalkAction:truncatePath` | methods, not fields | no |
+
+`action_perform_vaccination` was the **only** persistable removed, and
+`vacc_adjacent_square` is the only key touched. Both verified against
+`git diff HEAD`.
+
+### A missing permanent resolves to nil, silently
+
+`persist_lua.cpp` reads a persisted reference as `permanents[name]` — a plain
+`lua_gettable`. A name that is no longer registered yields **nil with no error**,
+and `idle.lua:62` guards `if action.after_use then`. So an old save does not
+crash; it loses the vaccination quietly.
+
+The consequence is worse than a lost vaccination, though. The old code stood the
+nurse still and ran the vaccine *after* the pause, so a save taken during that
+pause leaves:
+
+- the patient still `marked_for_vaccination`,
+- the nurse still holding `patient.reserved_for`,
+- no `vaccinate` action left in her queue.
+
+`markedPatientsCallForVaccination` skips any patient with `reserved_for` set, and
+`dropFromQueue` does **not** clear `reserved_for` (only `unassignCall` runs, and
+it touches `call.assigned` and `humanoid.on_call`). So the patient can never be
+vaccinated again for the rest of the game, and a nurse stays reserved for them.
+Note the success path never cleared `reserved_for` either — it relied on
+`marked_for_vaccination` going false, which here it does not.
+
+### The two migrations
+
+Both are version-guarded and follow the shape of the existing version 66
+migration in `World:afterLoad`, which repairs the same broken invariant for
+objects in a staff room and `gameLog`s what it released.
+
+**`Patient:afterLoad`, `old < 268`** — takes the vaccination mark off a patient
+who is `going_home`, since `goHome` will not run again for them.
+
+**`Epidemic:afterLoad`, `old < 268`** — walks `infected_patients` and releases any
+reservation held by a nurse with no pending `VaccinateAction` for that patient.
+`gameLog`s each release. Only the patient and the reserving nurse are touched, so
+a nurse merely passing through a room while pathing is left alone — the same
+reasoning as the version 66 migration.
+
+`Hospital:afterLoad` calls `Epidemic:afterLoad` (`hospital.lua:512`) before
+`World:afterLoad` reaches the patients, so the two run in that order. They are
+independent and neither depends on the other.
+
+**This second migration is the most speculative part of the whole change** and
+wants close review. It is a heuristic: it infers "the vaccination was lost" from
+the absence of a pending action, rather than from anything the save records. It
+is deliberately conservative — it only ever *clears* a reservation, never creates
+one, so a false positive costs a redundant re-dispatch rather than a stuck
+patient.
+
+## Known gaps and open questions
+
+### epidemic.lua coverage — closed 2026-10-05
+
+**This gap is now closed. `CorsixTH/Luatest/spec/epidemic_spec.lua`, 25 tests.**
+
+I had asserted for several sessions that `epidemic.lua` "cannot be loaded under
+busted because it pulls in the whole world", and put that in two committed
+documents as the reason the gap was acceptable. **It was wrong.** A bare
+`require("epidemic")` succeeds. The only load-time dependency is
+`corsixth.require("announcer")`, and `Luatest/corsixth.lua:25` aliases
+`corsixth.require` to plain `require`.
+
+**The require chain is order-sensitive and that is the real trap.** Each file
+subclasses the one before it, so `class.lua` raises `Superclass not defined at
+subclass definition` if the order is wrong. What works:
+
+```lua
+require("class_test_base")
+require("corsixth")
+require("entity")
+require("entities.humanoid")
+require("humanoid_action")
+require("humanoid_actions.walk")
+require("humanoid_actions.vaccinate")
+require("entities.humanoids.patient")   -- VaccinateAction asserts class.is(_, Patient)
+require("entities.humanoids.staff")
+require("entities.humanoids.staff.nurse")
+require("epidemic")
+```
+
+I lost time twice to this: once loading `nurse` without `Staff` before it, and
+once writing a probe harness whose regex wanted "successes" and got "1 success",
+which made a passing module look like a failure. Both looked like evidence about
+`epidemic.lua` and neither was.
+
+**`watchForVaccinationPatient` is module-local** and cannot be required. It is
+tested through the walk that `reapproachVaccinationPatient` queues, reading
+`walk.on_tile_step` off it and calling that. That is the honest way to reach it,
+and it doubles as proof the callback is actually wired up.
+
+The migration coverage drove out one real arithmetic error of mine: I asserted the
+intercept tile for a four-tile route was (3,1) when the largest head start is at
+(4,1). The test caught it.
+
+`calls_dispatcher.lua`, `walk.lua` and `vaccinate.lua` **do** load, so they are
+covered. Two things were needed to get at them:
+
+- `is_in_adjacent_square` was defined as `local x = permanent"key"(function ...)`,
+  and the harness replaces `permanent` with a stub returning a placeholder table,
+  so the rule was uncallable. Splitting the definition from the registration —
+  `permanent"vacc_adjacent_square"(is_in_adjacent_square)` — is behaviourally
+  identical in the real runtime, since `permanent` with one argument registers
+  and returns it, and makes the rule testable.
+- The reachability rule returns **nothing** rather than `false` when the squares
+  are too far apart. In the last argument position Lua truncates such a call to
+  zero values, so `assert.is_falsy(rule(a, b))` fails with "got: 0 arguments".
+  The spec routes the result through a local.
+
+### The room rule is duplicated in three places
+
+`verifyStaffForVaccination`, `is_in_adjacent_square` and now
+`reapproachVaccinationPatient` each independently encode "a patient in a room
+cannot be vaccinated". They can drift apart, and already have. Worth collapsing.
+
+### `interruptVaccinationActions` still strands calls
+
+It clears `call.assigned` and `nurse.on_call` by hand instead of going through
+`dropFromQueue`, so the call lingers in the queue. With the still-needs-
+vaccinating guard it is harmless — it fails verification and is dropped when the
+patient leaves `infected_patients` — but any future path that strands a call
+relies entirely on that guard.
+
+### A nurse stalled mid-approach for an unrelated reason
+
+If a nurse gets stuck during the walk (queueing at a door, say), nothing
+releases the reservation until her walk is interrupted. A periodic check in
+`Epidemic:tick()` would be more robust than relying on the walk finishing.
+
+### Problem 3, and why my framing of it was wrong
+
+Out of scope by the developer's decision on 2026-10-05. The notes below exist
+because the framing in this file was wrong until a later code map checked it.
+
+I had recorded the blocker as `verifyStaffForVaccination` rejecting a nurse who
+is `getRoom()`, with `answerCall` reachable only from `MeanderAction`. Both halves
+are true and neither is the operative cause:
+
+1. **`meander.lua:33` guards the entire answer-call branch on `and not room`.** A
+   nurse in a ward never reaches `answerCall` at all. She is not disqualified,
+   she simply never looks.
+2. **`callNurseForVaccination` never offers the call proactively.** It parks the
+   call straight into `call_queue` (`calls_dispatcher.lua:171-176`) and never
+   calls `findSuitableStaff`, unlike `callForStaffEachRoom` which routes through
+   `enqueue` (`:77` → `:288`).
+
+So removing the `getRoom()` clause from the verifier would have changed nothing on
+its own. Verified by reading, not by experiment.
+
+Useful contrast for whoever does pick it up: `verifyStaffForRoom`
+(`calls_dispatcher.lua:496-509`) **does** let a staff member be pre-empted out of
+a different room, gated on the `staff_allowed_to_move` policy (default `true`),
+and `getPriorityForRoom` only applies a −50 demerit for being in a room. The
+vaccination verifier is the odd one out: an unconditional block, no policy
+consultation, no priority demerit. A ward nurse is otherwise a perfectly good
+candidate for a room-staffing call, and `sendStaffToRoom:558` walks her straight
+out of the ward.
+
+Also worth knowing: `Epidemic:startCoverUp` (`epidemic.lua:396-408`) touches no
+nurse at all — it opens the timer, prunes the infected list and sets the mood
+icon. There is no existing epidemic-side hook for staff availability.
+
+`Staff:isIdle` is already `true` for a nurse in an empty ward; the "no patients
+or queue" precondition in the issue text already exists in code as
+`Room:isRoomInDemand()` (`room.lua:758-766`).
+
+Related latent bug, **not** fixed and not part of this work: `room.lua:606` reads
+`self.active` but `Room` only ever sets `self.is_active`, so that branch is dead.
+
+### Splitting the change
+
+Not decided. The diff spans three separable concerns: problem 1 (walking
+patients), problem 2 (the radius), and the two pre-existing bugs. The developer
+earlier agreed these "could generally be treated as separate tasks", and this
+change mixes them. Options:
+
+1. One PR covering all of it, with the pre-existing bugs called out.
+2. Problem 1 + problem 2 together (both "Original Feature" parity work), and
+   the two bugs split out as their own fix.
+3. Four separate PRs.
+
+Recommendation: option 2. The parity work belongs with the issue; the crash and
+the double vaccination are unrelated defects that would be easier reviewed and
+backported alone.
+
+## Validation performed
+
+| Check | Result |
+| --- | --- |
+| `busted spec/epidemic_spec.lua` | **25 pass / 0 fail** (new, added 2026-10-05) |
+| `busted spec/entities/humanoids/patient_spec.lua` | 20 pass / 0 fail (new) |
+| `busted spec/humanoid_actions/walk_spec.lua` | 6 pass / 0 fail (new) |
+| `busted spec/humanoid_actions/vaccinate_spec.lua` | 8 pass / 0 fail (new) |
+| `busted spec/calls_dispatcher_spec.lua` | 12 pass / 0 fail (new) |
+| `busted --directory=CorsixTH/Luatest` | **187 pass / 1 fail** |
+| same on clean `master` | 117 pass / 0 fail |
+| `luacheck --quiet --codes --ranges CorsixTH` | 0 warnings / 0 errors, 322 files (master: 318) |
+| `python3 scripts/check_lua_classes.py` | 275 files, clean |
+| `python3 scripts/check_whitespace.py` | exit 1, **all findings pre-existing** |
+| `git diff --check` | clean |
+| C++ files changed | 0, so no build or `ctest` needed |
+
+`spec/entities/humanoids/vip_spec.lua` fails intermittently (expects 15 from
+`12 - math.random(0,5)` with an unseeded RNG). It fires in roughly 9 runs out of
+12, and is the only failure when it does. No vip file appears anywhere in the
+diff. It also fails on clean `master`.
+
+`check_whitespace.py` exits 1, but every finding is pre-existing and outside this
+change: two tabs in `SpriteEncoder/scanner.cpp` and `SpriteEncoder/parser.cpp`,
+plus 167 vendored vcpkg headers under `build/`. Checked by running the script
+over each file in the diff — none is flagged.
+
+**Regression value was demonstrated for each guard** by removing it and
+confirming the failure, then restoring:
+
+| Removed | Result |
+| --- | --- |
+| walk support in `canBeTargetedForVaccination` | 2 failures |
+| the 5-tile radius | 1 failure |
+| the three nil-call guards | 3 failures |
+| the `sendStaffToRoom` ordering | 1 failure |
+| `WalkAction.tileTime` ignoring speed | 1 failure |
+| `WalkAction:truncatePath` truncating wrongly | 1 failure |
+| same-cell reverted to strictly adjacent | 3 failures |
+| the `wait_ticks` field | 1 failure |
+| `clearVaccinationMark` keeping the mark | 4 failures |
+| the `going_home`/`going_to_die`/`dead` guard in `canBeTargetedForVaccination` | 3 failures |
+| `goHome` no longer clearing the mark | 1 failure |
+| the whole `old < 268` patient migration | 1 failure |
+| that migration off by one (`old < 267`) | 1 failure |
+| its `going_home` guard | 1 failure |
+| `epidemic.lua`: drop the `old < 268` migration | 1 failure |
+| `epidemic.lua`: drop the room guard in `reapproach` | 1 failure |
+| `epidemic.lua`: allow arriving at the same tick | 1 failure |
+| `epidemic.lua`: take the first qualifying tile | 3 failures |
+| `epidemic.lua`: remove the lookahead cap | 1 failure |
+| `epidemic.lua`: unwire the tile-step callback | 2 failures, 4 errors |
+| `epidemic.lua`: drop the reach check in the callback | 2 failures |
+
+The first of those last three is the reported chase itself: `patient_spec.lua`
+calls the real `Patient:goHome("cured")` with the hospital, dispatcher and
+despawn path stubbed around it, and asserts the mark is gone and the call was
+dropped.
+
+**Not covered by any test: the `Epidemic:afterLoad` migration.** See the known
+gap below.
+
+## In-game testing by the developer
+
+Confirmed working, in stages:
+
+1. Walking patient now gets vaccinated.
+2. Nurses now cross the hospital for a marked patient.
+3. Fixed: nurse entering a room mid-chase releases the call and the patient, and
+   the icon updates.
+4. Fixed: picking a nurse up after a vaccination no longer causes a second
+   vaccination.
+5. Fixed: the nil-checkpoint crash.
+6. Fixed: a nurse no longer follows a cured patient out of the hospital.
+
+**Not yet re-tested since the radius removal, the crash fix, the
+`sendStaffToRoom` reordering, or the going-home fix.** The last confirmed in-game
+state was before those four changes. The reordering is the one most worth
+exercising, since it changes the order of two operations in a hot path; the
+accompanying test covers the displacement case but not live play.
+
+Still to check in game for the going-home fix: that the epidemic icon
+(`epidemy2` marked, `epidemy3` nurse assigned) actually disappears from a leaving
+patient, not just that the chase stopped. `clearVaccinationMark` calls
+`removeAnyEpidemicStatus`, which is unit-tested only by being observed to be
+called, not by checking the mood ladder.
+
+## Test savegames
+
+`Savegames/` in the repository root, untracked:
+
+- `0.68.0_epidemic.coverup-marked.sav` — three epidemic patients in the central
+  area, already marked for vaccination, with three idle nurses nearby. This is
+  the one to test with.
+- `0.68.0_epidemic.coverup-unmarked.sav` — same, unmarked; mark them yourself
+  with the vaccinator tool.
+
+Both are 0.68.0 saves and load in 0.71.0. `Savegames/` should not be committed.
+
+## Reproducing and re-testing
+
+- Reproduce with `midi_api` irrelevant; no MIDI device needed.
+- Any XMI or non-XMI music aside, this needs an epidemic with patients marked
+  for vaccination and at least two enabled tracks.
+- To check the nurse-crosses-the-hospital behaviour, put the marked patients far
+  from the nurses.
+- To check problem 3 remains open, watch nurses parked in wards: they will not
+  respond.
+
+## Notes for a reviewer
+
+- Lua 5.1 to 5.5 and LuaJIT compatibility: no new syntax, no version-dependent
+  functions. `math.abs` and `math.min`/`math.max` are used, all long-standing.
+- **`SAVEGAME_VERSION` bumped 267 → 268**, with the two migrations above. See
+  "Savegame compatibility" for what each persisted change needed.
+- `Patient.marked_for_vaccination` is **not initialised in the Patient
+  constructor**, so it is `nil` on fresh patients. The new method tolerates that.
+- The `permanent` keys `vacc_adjacent_square`, `vacc_find_face_direction` and
+  `action_interrupt_vaccination` are unchanged, so existing savegame references
+  to them still resolve.
+- `patient.reserved_for` holds a direct nurse reference and is the de-facto
+  lock preventing double dispatch. It is cleared on the give-up path and in
+  `interruptVaccinationActions`, but **not on the success path** — harmless
+  because `marked_for_vaccination` goes false, and pre-existing.
