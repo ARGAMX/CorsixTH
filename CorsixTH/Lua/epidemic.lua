@@ -759,4 +759,36 @@ function Epidemic:afterLoad(old, new)
     self.coverup_selected = self.coverup_in_progress
     self.coverup_in_progress = nil
   end
+  if old < 268 then
+    --[[ The old vaccination stood the nurse still for a few ticks and then ran
+      the vaccine through a callback hung off that pause. That callback is gone,
+      so a game saved during the pause loads it as nil and the vaccination is
+      lost without any complaint: the patient keeps their mark and the nurse
+      keeps the reservation. A reserved patient is skipped by
+      markedPatientsCallForVaccination, so nobody would ever be sent for them
+      again. Release the reservation so they are dispatched afresh.
+
+      Repairs the same broken invariant as the version 66 migration in
+      World:afterLoad, which does the same for objects in a staff room. Only the
+      patient and the nurse are touched, so a nurse passing through a room while
+      pathing is left alone. ]]
+    for _, patient in ipairs(self.infected_patients) do
+      local nurse = patient.reserved_for
+      -- reserved_for is only ever set to a nurse, by sendNurseToVaccinate.
+      if patient.marked_for_vaccination and class.is(nurse, Nurse) then
+        local pending = false
+        for _, action in pairs(nurse.action_queue) do
+          if class.is(action, VaccinateAction) and action.patient == patient then
+            pending = true
+            break
+          end
+        end
+        if not pending then
+          self.world:gameLog("Released a vaccination reservation with no "
+              .. "vaccination left to do.")
+          patient.reserved_for = nil
+        end
+      end
+    end
+  end
 end

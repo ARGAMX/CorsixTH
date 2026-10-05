@@ -26,18 +26,21 @@ local VaccinateAction = _G["VaccinateAction"]
 -- Vaccinate action constructor for a nurse.
 --!param patient (Patient) Patient to vaccinate.
 --!param fee Amount of money to pay.
-function VaccinateAction:VaccinateAction(patient, fee)
+--!param wait_ticks Optional. Ticks to stand waiting for the patient to reach
+-- the square the nurse has gone on ahead to. Absent when the nurse is walking
+-- up to a patient who is staying put.
+function VaccinateAction:VaccinateAction(patient, fee, wait_ticks)
   assert(class.is(patient, Patient), "Invalid value for parameter 'patient'")
   assert(type(fee) == "number", "Invalid value for parameter 'fee'")
 
   self:HumanoidAction("vaccinate")
   self.patient = patient -- Patient to vaccinate.
   self.vaccination_fee = fee -- Money to get from the patient.
+  self.wait_ticks = wait_ticks -- Ticks to wait for a patient on the move.
   self:setMustHappen(true)
 end
 
-local is_in_adjacent_square = permanent"vacc_adjacent_square"(
-function (patient,nurse)
+local function is_in_adjacent_square(patient, nurse)
   local x1, y1 = patient.tile_x, patient.tile_y
   local x2, y2 = nurse.tile_x, nurse.tile_y
 
@@ -45,14 +48,31 @@ function (patient,nurse)
     return false
   end
 
-  -- Determine if they are in an adjacent square
+  -- Determine if they are in the same square, or an adjacent one. A nurse
+  -- vaccinating a patient who is on the move ends up in the same square as
+  -- them, so allow for that as well as standing beside them.
   local x_diff = math.abs(x1-x2)
   local y_diff = math.abs(y1-y2)
-  if (x_diff + y_diff == 1) then
+  if (x_diff + y_diff <= 1) then
   -- And neither of them are in a room so must be outside
    return (not patient:getRoom() and not nurse:getRoom())
   end
-end)
+end
+-- Registered apart from the definition above so that the test suite can call it,
+-- as it replaces permanent with a stub returning a placeholder.
+permanent"vacc_adjacent_square"(is_in_adjacent_square)
+
+--! Whether the patient is close enough for this nurse to vaccinate them.
+--!
+--! Exposed on the class so that the epidemic code can apply the same rule while
+--! the nurse is still walking towards them, instead of keeping a second copy of
+--! it that could drift out of step with this one.
+--!param patient (Patient) the patient to be vaccinated.
+--!param nurse (Nurse) the nurse performing the vaccination.
+--!return (boolean) true if the nurse can vaccinate them from where they stand.
+function VaccinateAction.isInReach(patient, nurse)
+  return is_in_adjacent_square(patient, nurse)
+end
 
 local find_face_direction = permanent"vacc_find_face_direction"(
 function(nurse, patient)
@@ -87,33 +107,54 @@ local function vaccinate(action, nurse)
 
   local patient = action.patient
 
-  local perform_vaccination = --[[persistable:action_perform_vaccination]] function()
-    -- Check if they STILL are in an adjacent square
-    if is_in_adjacent_square(nurse, patient) then
-      CallsDispatcher.queueCallCheckpointAction(nurse)
-      nurse:queueAction(AnswerCallAction())
-      patient:setVaccinatedStatus()
-      patient.hospital:spendMoney(action.vaccination_fee, _S.transactions.vaccination)
-      patient:updateDynamicInfo()
-    else
-      patient:removeVaccinationCandidateStatus()
-      -- Drop it they may not even be the vacc candidate anymore
-      CallsDispatcher.queueCallCheckpointAction(nurse)
-      nurse:queueAction(AnswerCallAction())
-      patient.reserved_for = nil
-    end
-  end
-
   if is_in_adjacent_square(nurse,patient) then
+    -- Vaccinate on contact rather than after the nurse has stood still for a
+    -- moment. A patient who is on the move carries straight on walking while
+    -- the nurse pauses, so doing it the other way round loses them: by the
+    -- time the nurse moved, the patient had left the square.
+    patient:setVaccinatedStatus()
+    patient.hospital:spendMoney(action.vaccination_fee, _S.transactions.vaccination)
+    patient:updateDynamicInfo()
+
+    -- The nurse then stands still for a while.
     local face_direction = find_face_direction(nurse,patient)
     nurse:queueAction(IdleAction():setDirection(face_direction):setCount(5)
-        :setAfterUse(perform_vaccination):setOnInterrupt(interrupt_vaccination):setMustHappen(true))
+        :setOnInterrupt(interrupt_vaccination):setMustHappen(true))
+    CallsDispatcher.queueCallCheckpointAction(nurse)
+    nurse:queueAction(AnswerCallAction())
 
   else
-    patient:removeVaccinationCandidateStatus()
-    nurse:setCallCompleted()
-    patient.reserved_for = nil
-    nurse:queueAction(MeanderAction())
+    -- The nurse may have been sent to a square the patient reaches later on,
+    -- having deliberately got there first so as to meet them on the way. Wait
+    -- them out rather than turning away and losing them. One wait only: the
+    -- retry is queued without a wait, so this cannot repeat.
+    local wait_ticks = action.wait_ticks
+    if wait_ticks and wait_ticks > 0 then
+      nurse:queueAction(IdleAction():setCount(wait_ticks)
+          :setMustHappen(true))
+      nurse:queueAction(VaccinateAction(patient, action.vaccination_fee))
+      nurse:finishAction()
+      return
+    end
+
+    -- The patient moved on between the nurse setting off and arriving. If they
+    -- are still walking, aim again from where the nurse is now instead of
+    -- giving up, since a nurse and a patient walking towards each other pass
+    -- each other on the way and the first target is a square they have already
+    -- left. @see Epidemic:reapproachVaccinationPatient
+    local reapproached = false
+    local epidemic = nurse.hospital and nurse.hospital.epidemic
+    if epidemic and patient:getCurrentAction().name == "walk" then
+      reapproached = epidemic:reapproachVaccinationPatient(nurse, patient)
+    end
+
+    if not reapproached then
+      patient:removeVaccinationCandidateStatus()
+      -- Drop it they may not even be the vacc candidate anymore
+      nurse:setCallCompleted()
+      patient.reserved_for = nil
+      nurse:queueAction(MeanderAction())
+    end
   end
   nurse:finishAction()
 end
