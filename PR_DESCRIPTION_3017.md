@@ -12,22 +12,38 @@ Fixes #3017, problems 1 and 2. Problem 3 is untouched — see the last section.
 - The vaccine is administered **on contact**, with the nurse's pause afterwards,
   which is the order the original uses.
 - Any nurse in the hospital may answer a vaccination call, **at any distance**.
+- A nurse with marked patients waiting goes to **those patients** rather than to
+  the nearest room.
+- A room needing one doctor gets **one** doctor. An earlier commit on this branch
+  introduced a regression where every free doctor converged on it; see
+  [A regression this branch introduced, and its fix](#a-regression-this-branch-introduced-and-its-fix).
 
 ---
 
-## Scope: this branch carries three separate pieces of work
+## Scope: this branch carries five separate pieces of work
 
-The branch this sits on has two earlier commits, which are **not** part of this
+The branch this sits on has four earlier commits, which are **not** part of this
 change and have their own descriptions:
 
 | Commit | What it fixes |
 | --- | --- |
-| `855b190e` | An already-vaccinated patient could be vaccinated a second time |
-| `5da71729` | A crash, when a call-checkpoint action carried no call |
+| `6dd45a3d` | An already-vaccinated patient could be vaccinated a second time |
+| `23f842f7` | A crash, when a call-checkpoint action carried no call |
+| `e631aabe` | A regression from `23f842f7`: a crowd of doctors to one room |
+| `3b3b7177` | Vaccination losing to an ordinary room on priority |
 
-Neither was caused by this issue; both were found while testing it. If a smaller
-review is preferred, this change stands on its own without them — with one
-caveat, in [Savegame compatibility](#savegame-compatibility) below.
+`e631aabe` and `3b3b7177` are the two most recent and are described in full
+below, because both were found by playing the game during review of this branch.
+
+Neither of the first two was caused by this issue; both were found while testing
+it. If a smaller review is preferred, this change stands on its own without them —
+with one caveat, in [Savegame compatibility](#savegame-compatibility) below.
+
+`e631aabe` is worth flagging to a reviewer specifically, because it *modifies*
+`23f842f7` rather than sitting beside it. `23f842f7` swapped two lines of
+`sendStaffToRoom` to fix a crash, and in doing so introduced a worse bug. The
+replacement keeps `23f842f7`'s fix and discards only its reordering, so applying
+`e631aabe` without `23f842f7` present would reintroduce the crash.
 
 ---
 
@@ -214,6 +230,88 @@ a player re-marking a leaving patient with the vaccinator tool cannot restart it
 
 ---
 
+## A regression this branch introduced, and its fix
+
+Found by playing the game during review of this branch, and worth calling out
+plainly: `e631aabe` repairs a bug that **this branch's own `23f842f7` created**.
+It is not a pre-existing bug and not caused by the vaccination work.
+
+A room needing one doctor got a **crowd of free doctors** converging on it. When
+several rooms had patients queued, they all converged on a single room. `master`
+is clean.
+
+`23f842f7` swapped two lines of `sendStaffToRoom` so the checkpoint would capture
+`on_call` before `setNextAction` could clear it:
+
+```lua
+CallsDispatcher.queueCallCheckpointAction(staff, staffActionInterruptHandler)
+staff:setNextAction(room:createEnterAction(staff))
+```
+
+The capture is necessary. The **reorder is not**, and it breaks the queue.
+`queueAction` appends to the end of the queue, while `setNextAction` replaces the
+first slot that is not `must_happen` and removes everything after it — and a
+checkpoint only becomes `must_happen` once it *starts*. So the checkpoint queued
+on the first line is never protected: the `setNextAction` on the second line
+removes it and runs its `on_remove`, which is `staffActionInterruptHandler`.
+
+That handler clears `call.assigned` and `humanoid.on_call`. The call is
+**unassigned rather than dropped**, so it stays in `call_queue`, and `answerCall`
+will then hand it to any idle doctor who happens to look. Each of them walks to
+the same room. That is the crowd.
+
+The fix keeps `master`'s queue order **and** `23f842f7`'s capture, and does both
+in one sequence instead of trading one for the other:
+
+```lua
+local call = staff.on_call
+staff:setNextAction(room:createEnterAction(staff))
+CallsDispatcher.queueCallCheckpointAction(staff,
+    CallsDispatcher.staffActionInterruptHandler, call)
+```
+
+`queueCallCheckpointAction` takes an optional third argument for the call and
+falls back to reading `humanoid.on_call`, so **no other caller changes**.
+
+### The re-request inside that handler is a red herring
+
+Worth stating because it looks like the culprit and it cost two wasted attempts:
+the `callForStaff` inside `staffActionInterruptHandler` is a **no-op**. It reaches
+`enqueue`, which returns early because the key `Doctor1` is already queued, so it
+never created a second call. The line is guilty of unassigning the call, but its
+re-request did nothing at all — which is why removing it, the obvious first move,
+changed no behaviour and was confirmed in game not to.
+
+`Room:getMissingStaff` also still reports the room one doctor short throughout,
+because it only counts staff already inside the room and cannot see one walking
+there. That is a symptom of the unassigned call, not the cause of the crowd.
+
+---
+
+## Vaccination was losing to the nearest room
+
+`3b3b7177`, also found by playing the game. `getPriorityForVaccination` and
+`getPriorityForRoom` are both scored on path distance, so without a bias the
+nearest room always won and a marked patient was only vaccinated when no room
+happened to be closer.
+
+The bias is `-10000`, chosen to sit above every ordinary room adjustment and
+below the ones meant to trump anything:
+
+| Score | Source | Still outranks a marked patient? |
+| --- | --- | --- |
+| at worst `-40` | `-(5 * queue length) - (40 * fatigue) - 50`, bounded since fatigue is a 0..1 fraction | yes |
+| `-200000` | `door.queue:hasEmergencyPatient()` | **no — emergency wins** |
+| `-100000` | room needs a Researcher, Psychiatrist or Surgeon | **no — specialist wins** |
+
+So a marked patient does not make a nurse walk past an emergency or a
+specialist-only room, which is the intent of those two adjustments and is
+preserved deliberately.
+
+Additive: only a starting score changes, and no existing path is modified.
+
+---
+
 ## Savegame compatibility
 
 **`SAVEGAME_VERSION` 269 → 270.**
@@ -267,13 +365,17 @@ objects in a staff room and `gameLog`s what it released.
   patient and the reserving nurse are touched, so a nurse merely passing through a
   room while pathing is left alone.
 
-### The dependency on `855b190e`
+### The dependency on `6dd45a3d`
 
 `Epidemic:afterLoad` is the one part of this that is **not** purely additive. It
-repairs state left behind by the removed callback. If the two bug-fix commits are
-split off entirely, a save taken during that pause on the old code would still
+repairs state left behind by the removed callback. If the earlier bug-fix commits
+are split off entirely, a save taken during that pause on the old code would still
 soft-lock that one patient — a narrow five-tick window, but real. Everything else
 in this change is unaffected by their absence.
+
+`e631aabe` adds a second such dependency, in the other direction: it modifies
+`23f842f7`, so applying it without `23f842f7` present would reintroduce the
+nil-checkpoint crash.
 
 ---
 
@@ -383,23 +485,19 @@ Problem 3 is left as separate work.
 | `busted spec/entities/humanoids/patient_spec.lua` | **20 pass / 0 fail** (new) |
 | `busted spec/humanoid_actions/walk_spec.lua` | **6 pass / 0 fail** (new) |
 | `busted spec/humanoid_actions/vaccinate_spec.lua` | **8 pass / 0 fail** (new) |
-| `busted spec/calls_dispatcher_spec.lua` | **12 pass / 0 fail** |
-| `busted --directory=CorsixTH/Luatest` | **162 pass / 1 fail** |
+| `busted spec/epidemic_spec.lua` | **26 pass / 0 fail** (new) |
+| `busted spec/calls_dispatcher_spec.lua` | **18 pass / 0 fail** (6 new) |
+| `busted spec/room_staff_call_spec.lua` | **5 pass / 0 fail** (new) |
+| `busted`, full suite | **200 pass / 0 fail** |
 | same on clean `master` | 117 pass / 0 fail |
-| `luacheck --quiet --codes --ranges CorsixTH` | **0 warnings / 0 errors**, 322 files (master: 318) |
-| `python3 scripts/check_lua_classes.py` | 275 files, clean |
-| `python3 scripts/check_whitespace.py` | exit 1, **all findings pre-existing** |
+| `luacheck --quiet --codes CorsixTH/Lua CorsixTH/Luatest` | **0 warnings / 0 errors**, 323 files (master: 317) |
+| `tools/preflight.sh` | **5 passed, 0 failed** |
 | `git diff --check` | clean |
 
-`spec/entities/humanoids/vip_spec.lua` fails intermittently — it expects 15 from
-`12 - math.random(0,5)` with an unseeded RNG, and fires in roughly 9 runs out of
-12. It fails on clean `master` too, no vip file appears anywhere in the diff, and
-it is the only failure when it fires.
-
-`check_whitespace.py` exits 1, but every finding is pre-existing and outside this
-change: two tabs in `SpriteEncoder/scanner.cpp` and `SpriteEncoder/parser.cpp`,
-plus 167 vendored vcpkg headers under `build/`. Checked by running the script over
-each file in the diff — none is flagged.
+The suite is green because upstream PR #3578 landed on 2026-10-06 and pinned the
+RNG in `vip_spec`. Before that, `vip_spec` failed intermittently against an
+unseeded `math.random`; the flake was not caused by this branch and no vip file
+appears in the diff.
 
 Each guard was checked to have regression value by removing it and confirming the
 failure, then restoring:
@@ -420,19 +518,37 @@ failure, then restoring:
 | that migration off by one (`old < 267`) | 1 failure |
 | its `going_home` guard | 1 failure |
 
+For the two newest commits, the two halves of `e631aabe`'s fix were separated to
+confirm each is load-bearing:
+
+| Change | Result against `room_staff_call_spec.lua` |
+| --- | --- |
+| revert to `23f842f7`'s order (checkpoint queued first) | **0 pass / 5 fail** |
+| keep the order, drop the pre-read of the call | **1 fail** — the case `23f842f7` fixed |
+| both in place | **5 pass / 0 fail** |
+
+`spec/room_staff_call_spec.lua` was also run against **`master`'s**
+`calls_dispatcher.lua`: 4 of its 5 tests pass, and the one that fails is the test
+asserting `23f842f7`'s crash fix, which `master` does not have. That is the
+expected split — `master`'s ordering satisfies the crowd tests, and lacks only
+the nil-call capture. `spec/calls_dispatcher_spec.lua` against `master`: 9 of 18
+fail, which is the priority bias being absent.
+
 In game, on the 0.68.0 epidemic savegames: walking patients are vaccinated,
 nurses cross the hospital for a marked patient, a nurse whose patient enters a
 room releases the call and the icon updates, picking a nurse up after a
 vaccination no longer causes a second one, the nil-checkpoint crash is gone, and a
-cured patient is no longer chased out of the hospital.
+cured patient is no longer chased out of the hospital. After `e631aabe` and
+`3b3b7177`: a room needing one doctor gets **one** doctor, and a nurse with a
+marked patient goes to the patient rather than the room.
 
-**Not re-tested since the radius removal, the crash fix, or the
-`sendStaffToRoom` reordering.** The reordering is the one most worth exercising,
-since it changes the order of two operations in a hot path; the accompanying test
-covers the displacement case but not live play.
+**Not tested in game:** the multi-room case behind the crowd. A patient occupies
+one room in this game, so several rooms with queued patients at once cannot be
+arranged, and that case is covered by the spec only. Also not re-tested since the
+radius removal or the crash fix.
 
 Not run: no C++ changed, so no build, no `ctest`, no `clang-format` and no
-`clang-tidy`.
+`clang-tidy`. Only Lua 5.4 was available locally.
 
 **Not run: a load test against a real pre-270 save.** The compatibility reasoning
 above is derived from reading the persist code, not from reproducing a failure.
@@ -459,10 +575,15 @@ reservation migration.
   code did not either, and it is harmless because `marked_for_vaccination` goes
   false. That assumption is what made the missing-callback case a soft-lock rather
   than a harmless no-op.
-- `interruptVaccinationActions` clears `call.assigned` and `nurse.on_call` by hand
-  instead of going through `dropFromQueue`, so a call lingers in the queue. With
-  the `855b190e` guard it is harmless, but any future path that strands a call
-  relies entirely on that guard.
+- `interruptVaccinationActions` cleared `call.assigned` and `nurse.on_call` by hand
+  instead of going through `dropFromQueue`, so a call lingered in the queue. With
+  the `6dd45a3d` guard it was harmless, but any future path that strands a call
+  relied entirely on that guard. **Fixed** on a follow-up branch,
+  `ai/3017-drop-stranded-vaccination-call` (`12b3ebe7`, `03f2b364`), which is not
+  merged here yet.
+- `answerCall`'s pre-emption is untouched by `e631aabe`: a doctor already walking
+  to a room can still be preempted by a closer one. That is pre-existing
+  behaviour on `master`, not something this branch introduced.
 - If a nurse gets stuck during the walk — queueing at a door, say — nothing
   releases the reservation until her walk is interrupted. A periodic check in
   `Epidemic:tick()` would be more robust than relying on the walk finishing.

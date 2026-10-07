@@ -10,6 +10,13 @@ rooms — is **not** to be done inside #3017. It remains open on the issue.
 
 Issue: https://github.com/CorsixTH/CorsixTH/issues/3017
 
+**Two further defects were found on 2026-10-07 by playing the game during review,
+and both are committed.** `e631aabe` repairs a regression that `23f842f7` on this
+same branch introduced; `3b3b7177` adds a priority bias for vaccination. Neither
+is part of the #3017 work itself. Both are written up in detail below, and the
+`e631aabe` section is worth reading in full before touching `sendStaffToRoom` —
+two earlier attempts at it were wrong and were disproved in game.
+
 ### Branch layout
 
 All of it sits on `epidemic-vaccination-bug-fixes`, which is a poor branch name
@@ -30,6 +37,14 @@ that rebase; the pre-rebase equivalents are in the rebase log.
 | `9728dd58` | problem 2: any nurse may answer |
 | `435eb25b` | `epidemic.lua` test coverage |
 | `5ee8c546` | the two `.md` files, the commit to strip |
+| `e631aabe` | **regression from `23f842f7`**: a crowd of doctors to one room |
+| `3b3b7177` | vaccination losing to an ordinary room on priority |
+
+`e631aabe` and `3b3b7177` were committed on 2026-10-07, after `5ee8c546`. Each was
+built and tested as its own tree before committing — the crowd fix on its own
+first (194/0/0, priority spec reverted), then with the priority bias added
+(200/0/0) — and `tools/checksum.sh verify` confirms the tree that was played is
+byte-identical to the tree that got committed.
 
 Split by logic, helpers before callers, and each commit was verified to lint and
 test clean **in its own right** rather than only as a final tree.
@@ -313,6 +328,9 @@ checkpoint is queued with no call; a subsequent displacement crashes.
 set. `queueAction` appends and `setNextAction` replaces index `i`, so the
 resulting queue order is unchanged.
 
+> **This swap was itself a regression, repaired by `e631aabe`.** The reorder was
+> never necessary — only the capture was — and it broke the queue. See section 9.
+
 The earlier reasoning that this could not happen was wrong in one respect: it
 assumed every checkpoint holding `staffActionInterruptHandler` came from a path
 that had just set `on_call` via `executeCall`. That holds for the checkpoint
@@ -381,6 +399,149 @@ marked_for_vaccination`.
 **Not version-guarded and savegame-visible.** A save with a patient mid-`goHome`
 on resume will have the mark cleared, which is the intended behaviour. No
 `SAVEGAME_VERSION` bump.
+
+### 8. `e631aabe` — a crowd of free doctors to a single room
+
+Found by the developer in game on 2026-10-07: a room needing one doctor got a
+**crowd** of free doctors converging on it, and with several rooms holding
+patients they all converged on **one** room. Verified absent on `master`.
+
+**This is a regression from `23f842f7` on this same branch.** Not pre-existing,
+and not caused by the vaccination work.
+
+#### The mechanism
+
+`sendStaffToRoom`'s else branch, after `23f842f7`:
+
+```lua
+CallsDispatcher.queueCallCheckpointAction(staff, staffActionInterruptHandler)  -- appends
+staff:setNextAction(room:createEnterAction(staff))                             -- displaces it
+```
+
+Two facts collide. `Humanoid:queueAction` **appends** to the end of the queue
+(`humanoid.lua:686`). `Humanoid:setNextAction` (`humanoid.lua:615`) skips
+`must_happen` entries, then removes everything from that index **downwards**,
+running each `on_remove`. And a `CallCheckPointAction` only sets
+`must_happen = true` when it *starts* (`call_checkpoint.lua:38`).
+
+So the checkpoint queued on the first line is never protected, and the
+`setNextAction` on the second line removes it and runs
+`staffActionInterruptHandler`, which clears `call.assigned` and `humanoid.on_call`.
+
+The call is **unassigned, not dropped** — so it stays in `call_queue`. Then
+`CallsDispatcher:answerCall` finds it assignable and hands it to **any idle
+doctor**, each of whom walks to the same room. That is the crowd. A doctor already
+walking there has had `on_call` cleared, so `Staff:isIdle` also reports *him* free.
+
+`Room:getMissingStaff` (`room.lua:247`) compounds the appearance of it by only
+counting staff in `self.humanoids`, so it cannot see the doctor on his way. That
+is a symptom, not the cause.
+
+#### The fix
+
+Keep `master`'s queue order **and** `23f842f7`'s capture, and do both in one
+sequence rather than trading one for the other:
+
+```lua
+local call = staff.on_call
+staff:setNextAction(room:createEnterAction(staff))
+CallsDispatcher.queueCallCheckpointAction(staff,
+    CallsDispatcher.staffActionInterruptHandler, call)
+```
+
+`queueCallCheckpointAction` gained an optional third `call` parameter. When nil it
+reads `humanoid.on_call` as before, so **no other caller changes** and the
+default-handler path is untouched.
+
+#### What I got wrong, twice — read this before touching that handler
+
+The `callForStaff` inside `staffActionInterruptHandler` **looks** like the cause
+and it is not. It reaches `enqueue`, which returns early because the key `Doctor1`
+is already in `call_queue`, so it never creates a second call and never reaches
+`findSuitableStaff`. It is a no-op.
+
+I spent two fixes on it before the developer tested them and found neither
+changed anything:
+
+1. Reversing the two statements in `sendStaffToRoom` back to `master`'s order.
+   That would have reintroduced the nil-call crash `23f842f7` exists to fix.
+   Caught by the existing test at `calls_dispatcher_spec.lua:83`.
+2. Removing the `callForStaff` from `staffActionInterruptHandler`. A legitimate
+   reading — `onCheckpointCompleted` clears `call.assigned` when a checkpoint
+   *starts*, so a still-assigned call belongs to a checkpoint that never ran, and
+   an interruption while working never reaches that handler at all. So the
+   re-request looked redundant. It was redundant, but removing it addressed
+   nothing, because the damage was the unassignment on the two lines above it.
+   Confirmed in game not to help.
+
+**The clue that settled it was the developer's own second observation** — *"even
+with several calls they all go to just one room"*. A call that stays
+queued-but-unassigned is a structural explanation for exactly that, and it was in
+my own first report. I theorised past it instead of reading it. A symptom that
+seems structurally impossible is a fact about the queue, not noise to explain
+away.
+
+**Also worth recording:** going back to `master` and running the new spec there
+answered in one tool call what two speculative fixes had not — 5/5 pass on
+`master`, 5/5 fail on the branch. After two wrong diagnoses, diffing against a
+known-good branch is the move, not a third guess.
+
+#### Tests
+
+`CorsixTH/Luatest/spec/room_staff_call_spec.lua`, 5 cases, new file. Requires in
+order: entity, humanoid, humanoid_action, walk, call_checkpoint, staff, nurse,
+room, calls_dispatcher. The fixture **models** `Humanoid:setNextAction` by hand —
+skip `must_happen`, displace the rest downwards running `on_remove` — because the
+real method needs `TheApp.humanoid_actions`, which busted does not load.
+
+| Baseline | Result |
+| --- | --- |
+| revert to `23f842f7`'s order | **0 pass / 5 fail** |
+| keep the order, drop the pre-read | **1 fail** — the nil-call case |
+| `master`'s `calls_dispatcher.lua` | 4 pass / 1 fail — the one failure is the nil-call case, which `master` lacks |
+| both halves in place | **5 pass / 0 fail** |
+
+The `master` result is the useful one: it shows the crowd tests are satisfied by
+`master`'s ordering and the single failure is exactly `23f842f7`'s contribution.
+
+#### What the spec does *not* establish
+
+The stub models `setNextAction` rather than calling it, so the suite is a guard
+against reordering those lines, not evidence that the crowd is gone. **The
+developer's in-game observation is the real evidence.** This is the same failure
+mode that shipped broken on #3566, where a recording stub passed while the
+behaviour was wrong.
+
+The multi-room case — several rooms with queued patients all converging on one —
+cannot be tested in game, because a patient occupies one room. It is covered by
+the spec only. I asked the developer to perform that test without checking it was
+possible, which wasted a round and left the most distinctive symptom untested.
+
+### 9. `3b3b7177` — vaccination lost to the nearest room
+
+Also found in game, same session. `getPriorityForVaccination` and
+`getPriorityForRoom` are both scored on path distance, so with no bias the nearest
+room always won and a marked patient was only vaccinated when no room happened to
+be closer. In the original game a nurse with marked patients waiting goes to them
+and leaves the rooms.
+
+The bias is `-10000`, bounded deliberately:
+
+| Score | Source | Outranks a marked patient? |
+| --- | --- | --- |
+| at worst `-40` | `-(5 * queue length) - (40 * fatigue) - 50`; bounded because fatigue is a 0..1 fraction, so `-40 * fatigue` maxes at `-40` | yes |
+| `-200000` | `door.queue:hasEmergencyPatient()` | **no** |
+| `-100000` | room needs Researcher, Psychiatrist or Surgeon | **no** |
+
+I initially wrote in the source comment that the fatigue term was unbounded. It is
+not — that correction is in the committed comment.
+
+Additive: only a starting score changes, no existing path modified. Six tests in
+`calls_dispatcher_spec.lua`, including that an emergency and a specialist-only room
+still win.
+
+Problem 3 — idle nurses staying in their rooms — remains out of scope by the
+developer's decision of 2026-10-05. Its code map is under "Known gaps" below.
 
 ## Savegame compatibility
 
@@ -521,13 +682,19 @@ covered. Two things were needed to get at them:
 `reapproachVaccinationPatient` each independently encode "a patient in a room
 cannot be vaccinated". They can drift apart, and already have. Worth collapsing.
 
-### `interruptVaccinationActions` still strands calls
+### `interruptVaccinationActions` still strands calls — **fixed 2026-10-07**
 
-It clears `call.assigned` and `nurse.on_call` by hand instead of going through
-`dropFromQueue`, so the call lingers in the queue. With the still-needs-
-vaccinating guard it is harmless — it fails verification and is dropped when the
+It cleared `call.assigned` and `nurse.on_call` by hand instead of going through
+`dropFromQueue`, so the call lingered in the queue. With the still-needs-
+vaccinating guard it was harmless — it fails verification and is dropped when the
 patient leaves `infected_patients` — but any future path that strands a call
-relies entirely on that guard.
+relied entirely on that guard, and `unassignCall` asserts
+`assigned.on_call == call`.
+
+Fixed on `ai/3017-drop-stranded-vaccination-call` in `12b3ebe7` and `03f2b364`,
+which route through `dropFromQueue`. **Not yet merged into this branch** — it is a
+follow-up branch cut from it. The developer's in-game test confirmed a nurse picked
+up and put down is picked up correctly, twice.
 
 ### A nurse stalled mid-approach for an unrelated reason
 
@@ -595,28 +762,33 @@ backported alone.
 
 | Check | Result |
 | --- | --- |
-| `busted spec/epidemic_spec.lua` | **25 pass / 0 fail** (new, added 2026-10-05) |
+| `busted spec/epidemic_spec.lua` | **26 pass / 0 fail** (new, added 2026-10-05) |
 | `busted spec/entities/humanoids/patient_spec.lua` | 20 pass / 0 fail (new) |
 | `busted spec/humanoid_actions/walk_spec.lua` | 6 pass / 0 fail (new) |
 | `busted spec/humanoid_actions/vaccinate_spec.lua` | 8 pass / 0 fail (new) |
-| `busted spec/calls_dispatcher_spec.lua` | 12 pass / 0 fail (new) |
-| `busted --directory=CorsixTH/Luatest` | **187 pass / 1 fail** |
+| `busted spec/calls_dispatcher_spec.lua` | **18 pass / 0 fail** (6 added 2026-10-07) |
+| `busted spec/room_staff_call_spec.lua` | **5 pass / 0 fail** (new, 2026-10-07) |
+| `busted`, full suite | **200 pass / 0 fail** |
 | same on clean `master` | 117 pass / 0 fail |
-| `luacheck --quiet --codes --ranges CorsixTH` | 0 warnings / 0 errors, 322 files (master: 318) |
-| `python3 scripts/check_lua_classes.py` | 275 files, clean |
-| `python3 scripts/check_whitespace.py` | exit 1, **all findings pre-existing** |
+| `luacheck --quiet --codes CorsixTH/Lua CorsixTH/Luatest` | 0 warnings / 0 errors, 323 files (master: 317) |
+| `tools/preflight.sh` | **5 passed, 0 failed** |
+| `tools/checksum.sh verify` | **3 OK, 0 changed/missing** |
 | `git diff --check` | clean |
 | C++ files changed | 0, so no build or `ctest` needed |
 
-`spec/entities/humanoids/vip_spec.lua` fails intermittently (expects 15 from
-`12 - math.random(0,5)` with an unseeded RNG). It fires in roughly 9 runs out of
-12, and is the only failure when it does. No vip file appears anywhere in the
-diff. It also fails on clean `master`.
+All figures re-measured on 2026-10-07 against the tree at `3b3b7177`, not carried
+over from the earlier draft.
 
-`check_whitespace.py` exits 1, but every finding is pre-existing and outside this
-change: two tabs in `SpriteEncoder/scanner.cpp` and `SpriteEncoder/parser.cpp`,
-plus 167 vendored vcpkg headers under `build/`. Checked by running the script
-over each file in the diff — none is flagged.
+The suite is green because upstream PR #3578 (merged 2026-10-06) pinned the RNG in
+`vip_spec`. Before that it failed intermittently against an unseeded
+`math.random`; it was not caused by this branch, failed on clean `master` too, and
+no vip file appears in the diff.
+
+**Both new commits were verified as their own trees before committing**, not only
+as a final tree: the crowd fix alone (priority spec reverted) was 194/0/0 with
+preflight 5/5, and adding the priority bias gave 200/0/0. `checksum.sh` was
+written before the split and verified after, so the tree the developer played is
+byte-identical to the tree committed.
 
 **Regression value was demonstrated for each guard** by removing it and
 confirming the failure, then restoring:
@@ -665,12 +837,23 @@ Confirmed working, in stages:
    vaccination.
 5. Fixed: the nil-checkpoint crash.
 6. Fixed: a nurse no longer follows a cured patient out of the hospital.
+7. Fixed on 2026-10-07 (`e631aabe`): a room needing one doctor gets **one**
+   doctor, not a crowd of free doctors.
+8. Confirmed working on 2026-10-07 (`3b3b7177`): a nurse with a marked patient
+   goes to the patient rather than the room.
 
-**Not yet re-tested since the radius removal, the crash fix, the
-`sendStaffToRoom` reordering, or the going-home fix.** The last confirmed in-game
-state was before those four changes. The reordering is the one most worth
-exercising, since it changes the order of two operations in a hot path; the
-accompanying test covers the displacement case but not live play.
+**`e631aabe` and `3b3b7177` were both found this way — by the developer playing
+the game — and neither was caught by a test.** Items 7 and 8 are the second and
+third time on this branch that play found something the suite could not.
+
+**Not re-tested since the radius removal, the crash fix, or the going-home fix.**
+The crowd fix and the priority bias were both confirmed in game.
+
+**Not tested at all, and not testable in game:** the multi-room case behind the
+crowd — several rooms with queued patients all converging on one room. A patient
+occupies one room, so the state cannot be arranged by playing. I asked for that
+test without checking it was possible, which cost a round and left the most
+distinctive symptom of the regression uncovered by observation. The spec covers it.
 
 Still to check in game for the going-home fix: that the epidemic icon
 (`epidemy2` marked, `epidemy3` nurse assigned) actually disappears from a leaving
@@ -699,6 +882,41 @@ Both are 0.68.0 saves and load in 0.71.0. `Savegames/` should not be committed.
   from the nurses.
 - To check problem 3 remains open, watch nurses parked in wards: they will not
   respond.
+- To check `e631aabe`, no epidemic is needed: any room with a patient queued and
+  several free doctors will do. **Use the `macos-arm64-dev` build.** The
+  `macos-arm64-rel` build has `USE_SOURCE_DATADIRS=OFF` and reads Lua from the
+  installed copy outside the checkout, so it cannot see a source edit at all.
+- To check `3b3b7177`, start an epidemic, mark a patient, and watch which the
+  nurse commits to when a room is also in reach.
+
+## Lessons from the 2026-10-07 session
+
+Recorded because the failure pattern is the point, not the fix.
+
+- **Read the developer's symptom literally.** *"Even with several calls they all
+  go to just one room"* was the whole diagnosis — a call left queued-but-
+  unassigned — and it was in my own first report. I theorised past it twice. A
+  symptom that seems structurally impossible is a fact about the data structure,
+  not noise to explain away.
+- **The obvious culprit can be innocent.** `staffActionInterruptHandler`'s
+  `callForStaff` looks like the bug and is a no-op, because `enqueue` returns
+  early on an already-queued key. Two fixes went into it before that was checked.
+  When a line "cannot plausibly have the effect you are attributing to it", verify
+  that before editing it.
+- **After two wrong diagnoses, diff against a known-good branch.** Checking out
+  `master` and running the new spec there answered in one call what two
+  speculative fixes had not: 5/5 on master, 5/5 on the branch. A third guess would
+  have been a fourth guess.
+- **Ask whether a test instruction is performable before giving it.** I asked for
+  patients in three rooms at once; a patient occupies one room. The step was
+  impossible, so the most distinctive symptom went unobserved.
+- **A hand-off that says "no rebuild needed" must name the binary.** Saying that
+  without naming the build sent the developer to `macos-arm64-rel`, which cannot
+  see the change, and a working fix looked like it had failed. Their conclusion was
+  reasonable; my instruction was incomplete.
+- **Check the branch actually contains the change you are describing.** I told the
+  developer a fix was ready on a branch it was not on — it was in a stash on a
+  different branch — and the symptom they saw was the old behaviour.
 
 ## Notes for a reviewer
 
