@@ -11,40 +11,52 @@ rooms — is **not** to be done inside #3017. It remains open on the issue.
 Issue: https://github.com/CorsixTH/CorsixTH/issues/3017
 
 **Two further defects were found on 2026-10-07 by playing the game during review,
-and both are committed.** `e631aabe` repairs a regression that `23f842f7` on this
-same branch introduced; `3b3b7177` adds a priority bias for vaccination. Neither
-is part of the #3017 work itself. Both are written up in detail below, and the
-`e631aabe` section is worth reading in full before touching `sendStaffToRoom` —
-two earlier attempts at it were wrong and were disproved in game.
+and both are committed.** *Keep a call assigned while the staff member walks to the
+room* repairs a regression that *Two pre-existing call-dispatcher bugs* on this same
+branch introduced; *Send a nurse to a marked patient before an ordinary room* adds a
+priority bias for vaccination. Neither is part of the #3017 work itself. Both are
+written up in detail below, and the crowd fix is worth reading in full before
+touching `sendStaffToRoom` — two earlier attempts at it were wrong and were
+disproved in game.
 
 ### Branch layout
 
-All of it sits on `epidemic-vaccination-bug-fixes`, which is a poor branch name
-for #3017 but is where the work accumulated. The developer is reworking this by
-hand.
+All of it sits on `ai/3017-epidemic-vaccination`. A second branch,
+`ai/3017-drop-stranded-vaccination-call`, points at the same commit.
 
 **Rebased onto `master` on 2026-10-05**, after #3578 merged and upstream took
-`SAVEGAME_VERSION` 268 → 269 for patient-cost inflation. Every SHA below is from
-that rebase; the pre-rebase equivalents are in the rebase log.
+`SAVEGAME_VERSION` 268 → 269 for patient-cost inflation.
 
-| Commit | Concern |
-| --- | --- |
-| `6dd45a3d` | pre-existing bug: vaccinating a patient who no longer needs it |
-| `23f842f7` | pre-existing bug: nil-call checkpoint crash |
-| `82531f29` | walk mechanism: `tileTime`, `setOnTileStep`, `truncatePath` |
-| `b87de296` | vaccinate on contact, plus the 269 → 270 bump and the reservation migration |
-| `d9972202` | problem 1: vaccinate a walking patient, and the going-home fix |
-| `9728dd58` | problem 2: any nurse may answer |
-| `435eb25b` | `epidemic.lua` test coverage |
-| `5ee8c546` | the two `.md` files, the commit to strip |
-| `e631aabe` | **regression from `23f842f7`**: a crowd of doctors to one room |
-| `3b3b7177` | vaccination losing to an ordinary room on priority |
+Commits are referred to **by subject, not by hash** — this branch has been rebased
+and squashed, and hashes went stale every time. The label in the left column is what
+the prose uses; the subject is what `git log --grep` will find.
 
-`e631aabe` and `3b3b7177` were committed on 2026-10-07, after `5ee8c546`. Each was
+| Label | Subject | Concern |
+| --- | --- | --- |
+| `pre-existing-bugs` | Two pre-existing call-dispatcher bugs, neither caused by this issue | **two** defects in one commit: a patient vaccinated twice, and a crash on a nil-call checkpoint. Found while testing #3017, not caused by it |
+| `walk-hooks` | Give WalkAction the hooks a vaccination chase needs | walk mechanism: `tileTime`, `setOnTileStep`, `truncatePath` |
+| `vaccinate-on-contact` | Vaccinate on contact, and repair saves for the removed callback | plus the 269 → 270 bump and the reservation migration |
+| `vaccinate-walking` | Let a nurse vaccinate a patient who is walking | problem 1, and the going-home fix |
+| `any-nurse` | Let any nurse answer a vaccination call, at any distance | problem 2 |
+| `epidemic-tests` | Cover epidemic.lua's vaccination decisions with tests | `epidemic.lua` coverage |
+| `epidemic-docs` | Record the epidemic.lua test coverage in the #3017 documents | the two `.md` files, the commit to strip |
+| `renumber` | Renumber the vaccination migrations to 270 after the rebase | moved both migration guards with the bump |
+| `crowd-fix` | Keep a call assigned while the staff member walks to the room | **regression from `pre-existing-bugs`**: a crowd of doctors to one room |
+| `priority-bias` | Send a nurse to a marked patient before an ordinary room | vaccination losing to the nearest room |
+| `fix-docs` | Record the crowd fix and the vaccination priority bias | the two `.md` files, the commit to strip |
+| `drop-stranded` | Drop the vaccination call through the dispatcher | the stranded vaccination call, part 1 |
+| `pickup-fix` | Keep a pickup from being cancelled when unassigning a vaccination call | part 2: a picked-up nurse could not be repositioned |
+
+`crowd-fix` and `priority-bias` were committed on 2026-10-07, after `epidemic-docs`. Each was
 built and tested as its own tree before committing — the crowd fix on its own
 first (194/0/0, priority spec reverted), then with the priority bias added
 (200/0/0) — and `tools/checksum.sh verify` confirms the tree that was played is
 byte-identical to the tree that got committed.
+
+`drop-stranded` and `pickup-fix` **are** merged here, despite what an earlier draft
+of this file said. They were cut onto a separate branch, rebased, and then both
+branches were fast-forwarded together — so the "not yet merged" note was wrong from
+the moment the rebase landed.
 
 Split by logic, helpers before callers, and each commit was verified to lint and
 test clean **in its own right** rather than only as a final tree.
@@ -328,7 +340,7 @@ checkpoint is queued with no call; a subsequent displacement crashes.
 set. `queueAction` appends and `setNextAction` replaces index `i`, so the
 resulting queue order is unchanged.
 
-> **This swap was itself a regression, repaired by `e631aabe`.** The reorder was
+> **This swap was itself a regression, repaired by *Keep a call assigned while the staff member walks to the room*.** The reorder was
 > never necessary — only the capture was — and it broke the queue. See section 9.
 
 The earlier reasoning that this could not happen was wrong in one respect: it
@@ -400,18 +412,18 @@ marked_for_vaccination`.
 on resume will have the mark cleared, which is the intended behaviour. No
 `SAVEGAME_VERSION` bump.
 
-### 8. `e631aabe` — a crowd of free doctors to a single room
+### 8. *Keep a call assigned while the staff member walks to the room*
 
 Found by the developer in game on 2026-10-07: a room needing one doctor got a
 **crowd** of free doctors converging on it, and with several rooms holding
 patients they all converged on **one** room. Verified absent on `master`.
 
-**This is a regression from `23f842f7` on this same branch.** Not pre-existing,
+**This is a regression from `pre-existing-bugs` on this same branch.** Not pre-existing,
 and not caused by the vaccination work.
 
 #### The mechanism
 
-`sendStaffToRoom`'s else branch, after `23f842f7`:
+`sendStaffToRoom`'s else branch, after `pre-existing-bugs`:
 
 ```lua
 CallsDispatcher.queueCallCheckpointAction(staff, staffActionInterruptHandler)  -- appends
@@ -439,7 +451,7 @@ is a symptom, not the cause.
 
 #### The fix
 
-Keep `master`'s queue order **and** `23f842f7`'s capture, and do both in one
+Keep `master`'s queue order **and** `pre-existing-bugs`'s capture, and do both in one
 sequence rather than trading one for the other:
 
 ```lua
@@ -464,7 +476,7 @@ I spent two fixes on it before the developer tested them and found neither
 changed anything:
 
 1. Reversing the two statements in `sendStaffToRoom` back to `master`'s order.
-   That would have reintroduced the nil-call crash `23f842f7` exists to fix.
+   That would have reintroduced the nil-call crash `pre-existing-bugs` exists to fix.
    Caught by the existing test at `calls_dispatcher_spec.lua:83`.
 2. Removing the `callForStaff` from `staffActionInterruptHandler`. A legitimate
    reading — `onCheckpointCompleted` clears `call.assigned` when a checkpoint
@@ -496,13 +508,13 @@ real method needs `TheApp.humanoid_actions`, which busted does not load.
 
 | Baseline | Result |
 | --- | --- |
-| revert to `23f842f7`'s order | **0 pass / 5 fail** |
+| revert to `pre-existing-bugs`'s order | **0 pass / 5 fail** |
 | keep the order, drop the pre-read | **1 fail** — the nil-call case |
 | `master`'s `calls_dispatcher.lua` | 4 pass / 1 fail — the one failure is the nil-call case, which `master` lacks |
 | both halves in place | **5 pass / 0 fail** |
 
 The `master` result is the useful one: it shows the crowd tests are satisfied by
-`master`'s ordering and the single failure is exactly `23f842f7`'s contribution.
+`master`'s ordering and the single failure is exactly `pre-existing-bugs`'s contribution.
 
 #### What the spec does *not* establish
 
@@ -517,7 +529,7 @@ cannot be tested in game, because a patient occupies one room. It is covered by
 the spec only. I asked the developer to perform that test without checking it was
 possible, which wasted a round and left the most distinctive symptom untested.
 
-### 9. `3b3b7177` — vaccination lost to the nearest room
+### 9. *Send a nurse to a marked patient before an ordinary room*
 
 Also found in game, same session. `getPriorityForVaccination` and
 `getPriorityForRoom` are both scored on path distance, so with no bias the nearest
@@ -691,10 +703,12 @@ patient leaves `infected_patients` — but any future path that strands a call
 relied entirely on that guard, and `unassignCall` asserts
 `assigned.on_call == call`.
 
-Fixed on `ai/3017-drop-stranded-vaccination-call` in `12b3ebe7` and `03f2b364`,
-which route through `dropFromQueue`. **Not yet merged into this branch** — it is a
-follow-up branch cut from it. The developer's in-game test confirmed a nurse picked
-up and put down is picked up correctly, twice.
+Fixed by `drop-stranded` and `pickup-fix`, which route through `dropFromQueue`.
+**Both are on this branch.** They were cut onto `ai/3017-drop-stranded-vaccination-call`,
+rebased onto this branch, and then the two branches were fast-forwarded together —
+so an earlier draft of this file calling them "not yet merged" was wrong from the
+moment the rebase landed, and stayed wrong through several edits. The developer's
+in-game test confirmed a nurse picked up and put down is picked up correctly, twice.
 
 ### A nurse stalled mid-approach for an unrelated reason
 
@@ -776,7 +790,7 @@ backported alone.
 | `git diff --check` | clean |
 | C++ files changed | 0, so no build or `ctest` needed |
 
-All figures re-measured on 2026-10-07 against the tree at `3b3b7177`, not carried
+All figures re-measured on 2026-10-07 against the tree at `priority-bias`, not carried
 over from the earlier draft.
 
 The suite is green because upstream PR #3578 (merged 2026-10-06) pinned the RNG in
@@ -837,12 +851,12 @@ Confirmed working, in stages:
    vaccination.
 5. Fixed: the nil-checkpoint crash.
 6. Fixed: a nurse no longer follows a cured patient out of the hospital.
-7. Fixed on 2026-10-07 (`e631aabe`): a room needing one doctor gets **one**
+7. Fixed on 2026-10-07 (`crowd-fix`): a room needing one doctor gets **one**
    doctor, not a crowd of free doctors.
-8. Confirmed working on 2026-10-07 (`3b3b7177`): a nurse with a marked patient
+8. Confirmed working on 2026-10-07 (`priority-bias`): a nurse with a marked patient
    goes to the patient rather than the room.
 
-**`e631aabe` and `3b3b7177` were both found this way — by the developer playing
+**`crowd-fix` and `priority-bias` were both found this way — by the developer playing
 the game — and neither was caught by a test.** Items 7 and 8 are the second and
 third time on this branch that play found something the suite could not.
 
@@ -882,11 +896,11 @@ Both are 0.68.0 saves and load in 0.71.0. `Savegames/` should not be committed.
   from the nurses.
 - To check problem 3 remains open, watch nurses parked in wards: they will not
   respond.
-- To check `e631aabe`, no epidemic is needed: any room with a patient queued and
+- To check `crowd-fix`, no epidemic is needed: any room with a patient queued and
   several free doctors will do. **Use the `macos-arm64-dev` build.** The
   `macos-arm64-rel` build has `USE_SOURCE_DATADIRS=OFF` and reads Lua from the
   installed copy outside the checkout, so it cannot see a source edit at all.
-- To check `3b3b7177`, start an epidemic, mark a patient, and watch which the
+- To check `priority-bias`, start an epidemic, mark a patient, and watch which the
   nurse commits to when a room is also in reach.
 
 ## Lessons from the 2026-10-07 session

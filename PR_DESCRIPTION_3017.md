@@ -20,30 +20,34 @@ Fixes #3017, problems 1 and 2. Problem 3 is untouched — see the last section.
 
 ---
 
-## Scope: this branch carries five separate pieces of work
+## Scope: this branch carries several separate pieces of work
 
-The branch this sits on has four earlier commits, which are **not** part of this
-change and have their own descriptions:
+Commits are named by **subject**, not by hash — this branch has been rebased and
+squashed, and hashes went stale every time.
 
-| Commit | What it fixes |
+The commit this change is *not* sits on four earlier commits:
+
+| Commit subject | What it fixes |
 | --- | --- |
-| `6dd45a3d` | An already-vaccinated patient could be vaccinated a second time |
-| `23f842f7` | A crash, when a call-checkpoint action carried no call |
-| `e631aabe` | A regression from `23f842f7`: a crowd of doctors to one room |
-| `3b3b7177` | Vaccination losing to an ordinary room on priority |
+| Two pre-existing call-dispatcher bugs, neither caused by this issue | An already-vaccinated patient could be vaccinated a second time; **and** a crash when a call-checkpoint action carried no call |
+| Keep a call assigned while the staff member walks to the room | A regression from the above: a crowd of doctors to one room |
+| Send a nurse to a marked patient before an ordinary room | Vaccination losing to the nearest room |
 
-`e631aabe` and `3b3b7177` are the two most recent and are described in full
-below, because both were found by playing the game during review of this branch.
+The first carries **two** separate defects, which is why it reads as one row.
 
-Neither of the first two was caused by this issue; both were found while testing
-it. If a smaller review is preferred, this change stands on its own without them —
-with one caveat, in [Savegame compatibility](#savegame-compatibility) below.
+The two most recent are described in full below, because both were found by playing
+the game during review of this branch.
 
-`e631aabe` is worth flagging to a reviewer specifically, because it *modifies*
-`23f842f7` rather than sitting beside it. `23f842f7` swapped two lines of
-`sendStaffToRoom` to fix a crash, and in doing so introduced a worse bug. The
-replacement keeps `23f842f7`'s fix and discards only its reordering, so applying
-`e631aabe` without `23f842f7` present would reintroduce the crash.
+Neither of the first two defects was caused by this issue; both were found while
+testing it. If a smaller review is preferred, this change stands on its own without
+them — with one caveat, in [Savegame compatibility](#savegame-compatibility) below.
+
+**Keep a call assigned while the staff member walks to the room** is worth flagging
+specifically, because it *modifies* the first commit rather than sitting beside it.
+That commit swapped two lines of `sendStaffToRoom` to fix a crash, and in doing so
+introduced a worse bug. The replacement keeps the crash fix and discards only the
+reordering, so applying it without the first commit present would reintroduce the
+crash.
 
 ---
 
@@ -233,14 +237,14 @@ a player re-marking a leaving patient with the vaccinator tool cannot restart it
 ## A regression this branch introduced, and its fix
 
 Found by playing the game during review of this branch, and worth calling out
-plainly: `e631aabe` repairs a bug that **this branch's own `23f842f7` created**.
+plainly: `crowd-fix` repairs a bug that **this branch's own `pre-existing-bugs` created**.
 It is not a pre-existing bug and not caused by the vaccination work.
 
 A room needing one doctor got a **crowd of free doctors** converging on it. When
 several rooms had patients queued, they all converged on a single room. `master`
 is clean.
 
-`23f842f7` swapped two lines of `sendStaffToRoom` so the checkpoint would capture
+`pre-existing-bugs` swapped two lines of `sendStaffToRoom` so the checkpoint would capture
 `on_call` before `setNextAction` could clear it:
 
 ```lua
@@ -260,7 +264,7 @@ That handler clears `call.assigned` and `humanoid.on_call`. The call is
 will then hand it to any idle doctor who happens to look. Each of them walks to
 the same room. That is the crowd.
 
-The fix keeps `master`'s queue order **and** `23f842f7`'s capture, and does both
+The fix keeps `master`'s queue order **and** `pre-existing-bugs`'s capture, and does both
 in one sequence instead of trading one for the other:
 
 ```lua
@@ -290,7 +294,7 @@ there. That is a symptom of the unassigned call, not the cause of the crowd.
 
 ## Vaccination was losing to the nearest room
 
-`3b3b7177`, also found by playing the game. `getPriorityForVaccination` and
+`priority-bias`, also found by playing the game. `getPriorityForVaccination` and
 `getPriorityForRoom` are both scored on path distance, so without a bias the
 nearest room always won and a marked patient was only vaccinated when no room
 happened to be closer.
@@ -365,7 +369,7 @@ objects in a staff room and `gameLog`s what it released.
   patient and the reserving nurse are touched, so a nurse merely passing through a
   room while pathing is left alone.
 
-### The dependency on `6dd45a3d`
+### The dependency on *Two pre-existing call-dispatcher bugs*
 
 `Epidemic:afterLoad` is the one part of this that is **not** purely additive. It
 repairs state left behind by the removed callback. If the earlier bug-fix commits
@@ -373,8 +377,8 @@ are split off entirely, a save taken during that pause on the old code would sti
 soft-lock that one patient — a narrow five-tick window, but real. Everything else
 in this change is unaffected by their absence.
 
-`e631aabe` adds a second such dependency, in the other direction: it modifies
-`23f842f7`, so applying it without `23f842f7` present would reintroduce the
+`crowd-fix` adds a second such dependency, in the other direction: it modifies
+`pre-existing-bugs`, so applying it without `pre-existing-bugs` present would reintroduce the
 nil-checkpoint crash.
 
 ---
@@ -518,18 +522,18 @@ failure, then restoring:
 | that migration off by one (`old < 267`) | 1 failure |
 | its `going_home` guard | 1 failure |
 
-For the two newest commits, the two halves of `e631aabe`'s fix were separated to
+For the two newest commits, the two halves of `crowd-fix`'s fix were separated to
 confirm each is load-bearing:
 
 | Change | Result against `room_staff_call_spec.lua` |
 | --- | --- |
-| revert to `23f842f7`'s order (checkpoint queued first) | **0 pass / 5 fail** |
-| keep the order, drop the pre-read of the call | **1 fail** — the case `23f842f7` fixed |
+| revert to `pre-existing-bugs`'s order (checkpoint queued first) | **0 pass / 5 fail** |
+| keep the order, drop the pre-read of the call | **1 fail** — the case `pre-existing-bugs` fixed |
 | both in place | **5 pass / 0 fail** |
 
 `spec/room_staff_call_spec.lua` was also run against **`master`'s**
 `calls_dispatcher.lua`: 4 of its 5 tests pass, and the one that fails is the test
-asserting `23f842f7`'s crash fix, which `master` does not have. That is the
+asserting `pre-existing-bugs`'s crash fix, which `master` does not have. That is the
 expected split — `master`'s ordering satisfies the crowd tests, and lacks only
 the nil-call capture. `spec/calls_dispatcher_spec.lua` against `master`: 9 of 18
 fail, which is the priority bias being absent.
@@ -538,8 +542,8 @@ In game, on the 0.68.0 epidemic savegames: walking patients are vaccinated,
 nurses cross the hospital for a marked patient, a nurse whose patient enters a
 room releases the call and the icon updates, picking a nurse up after a
 vaccination no longer causes a second one, the nil-checkpoint crash is gone, and a
-cured patient is no longer chased out of the hospital. After `e631aabe` and
-`3b3b7177`: a room needing one doctor gets **one** doctor, and a nurse with a
+cured patient is no longer chased out of the hospital. After `crowd-fix` and
+`priority-bias`: a room needing one doctor gets **one** doctor, and a nurse with a
 marked patient goes to the patient rather than the room.
 
 **Not tested in game:** the multi-room case behind the crowd. A patient occupies
@@ -577,13 +581,14 @@ reservation migration.
   than a harmless no-op.
 - `interruptVaccinationActions` cleared `call.assigned` and `nurse.on_call` by hand
   instead of going through `dropFromQueue`, so a call lingered in the queue. With
-  the `6dd45a3d` guard it was harmless, but any future path that strands a call
-  relied entirely on that guard. **Fixed** on a follow-up branch,
-  `ai/3017-drop-stranded-vaccination-call` (`12b3ebe7`, `03f2b364`), which is not
-  merged here yet.
-- `answerCall`'s pre-emption is untouched by `e631aabe`: a doctor already walking
-  to a room can still be preempted by a closer one. That is pre-existing
-  behaviour on `master`, not something this branch introduced.
+  the guard from "Two pre-existing call-dispatcher bugs" it was harmless, but any
+  future path that strands a call relied entirely on that guard. **Fixed** by *Drop
+  the vaccination call through the dispatcher* and *Keep a pickup from being
+  cancelled when unassigning a vaccination call*, both on this branch.
+- `answerCall`'s pre-emption is untouched by *Keep a call assigned while the staff
+  member walks to the room*: a doctor already walking to a room can still be
+  preempted by a closer one. That is pre-existing behaviour on `master`, not
+  something this branch introduced.
 - If a nurse gets stuck during the walk — queueing at a door, say — nothing
   releases the reservation until her walk is interrupted. A periodic check in
   `Epidemic:tick()` would be more robust than relying on the walk finishing.

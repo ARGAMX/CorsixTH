@@ -5,7 +5,7 @@
 **Cause found, fixed, covered by unit tests, and hit and confirmed in game.**
 Committed on `epidemic-vaccination-bug-fixes`, second commit.
 
-Pre-existing defect, present on `master` at `debb0f4c`. Found while testing
+Pre-existing defect, present on an older `master`. Found while testing
 #3017 and reported separately, because it is unrelated to epidemic parity work.
 
 ## The crash

@@ -7,7 +7,7 @@ game.** Committed on `epidemic-vaccination-bug-fixes`.
 
 Not an issue number: found while testing #3017 and reported separately, because
 it is unrelated to epidemic parity work. It is a pre-existing defect, present on
-`master` at `debb0f4c`.
+an older `master`.
 
 ## The symptom
 
