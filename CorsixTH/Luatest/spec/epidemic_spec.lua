@@ -771,6 +771,85 @@ describe("Epidemic:interruptVaccinationActions:", function()
     assert.equals(0, reassigned)
   end)
 
+  --[[ Picked up while walking to vaccinate, the nurse dropped straight back down
+    and could not be repositioned. PickupAction must_happen, and
+    Humanoid:setNextAction skips over a must_happen action at the head of the
+    queue by marking it todo_interrupt and dispatching its handler;
+    action_pickup_interrupt ends with finishAction, so she dropped.
+
+    Every earlier test here called interruptVaccinationActions directly, so none of
+    them had a real must_happen action at the head of the queue, and none could see
+    this. ]]
+  describe("with an action in progress at the head of the queue:", function()
+    --! Give the nurse a real setNextAction. makeNurse stubs it, and the
+    --! must_happen skip is the whole mechanism, so a stub cannot show it.
+    local function nurseWithHead(head, call, dispatcher)
+      local patient = makeWalkingPatient(1, 1)
+      local nurse = makeRealNurse(2, 1)
+      nurse.setNextAction = nil
+      nurse.action_queue = {head}
+      nurse.on_call = call
+      call.object = patient
+      call.assigned = nurse
+      dispatcher.call_queue[patient] = {[call.key] = call}
+      return nurse, makeEpidemic({dispatcher = dispatcher})
+    end
+
+    it("does not cancel a pickup that is interrupting the nurse", function()
+      local finished = false
+      local pickup = {
+        name = "pickup",
+        must_happen = true,
+        uninterruptible = false,
+        on_interrupt = function()
+          finished = true
+        end,
+      }
+      local dispatcher = CallsDispatcher({})
+      dispatcher.world = {entities = {}}
+      local nurse, epidemic = nurseWithHead(pickup, makeQueuedCall(
+        makeWalkingPatient(1, 1), nil), dispatcher)
+      nurse.on_call.object.reserved_for = nurse
+
+      epidemic:interruptVaccinationActions(nurse)
+
+      -- She must stay lifted: no AnswerCallAction behind the pickup, and the
+      -- pickup's own interrupt handler must not have been dispatched.
+      assert.is_false(finished)
+      assert.equals(1, #nurse.action_queue)
+      assert.equals(pickup, nurse.action_queue[1])
+    end)
+
+    it("still offers her another call for a plain walk interrupt", function()
+      -- The counterpart to the pickup case, and the one my first guard broke: every
+      -- started walk must_happen (walk.lua sets it in action_walk_start), and
+      -- interruptVaccinationActions is reached from the walk's own interrupt
+      -- handler, so the head is always a must_happen walk in the normal case. A
+      -- guard on must_happen therefore suppressed the re-answer always, not just
+      -- for pickups. Only a pickup is harmful, because only its interrupt handler
+      -- finishes the action.
+      local walk = {
+        name = "walk",
+        must_happen = true,
+        uninterruptible = false,
+        on_interrupt = function() end,
+      }
+      local dispatcher = CallsDispatcher({})
+      dispatcher.world = {entities = {}}
+      local nurse, epidemic = nurseWithHead(walk, makeQueuedCall(
+        makeWalkingPatient(1, 1), nil), dispatcher)
+      nurse.on_call.object.reserved_for = nurse
+
+      epidemic:interruptVaccinationActions(nurse)
+
+      -- She must be given an AnswerCallAction, or she stands idle until she
+      -- happens to finish a meander.
+      local names = {}
+      for _i, a in ipairs(nurse.action_queue) do names[#names + 1] = a.name end
+      assert.equals("answer_call", names[2])
+    end)
+  end)
+
   it("does nothing when the nurse is not on a call", function()
     local nurse = makeRealNurse(2, 1)
     local epidemic = makeEpidemic({dispatcher = CallsDispatcher()})

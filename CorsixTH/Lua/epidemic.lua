@@ -820,10 +820,36 @@ function Epidemic:interruptVaccinationActions(nurse)
     --
     -- Dropping the call does not stop it being recreated: this clears
     -- reserved_for, and Epidemic:markedPatientsCallForVaccination runs every tick
-    -- and creates a fresh call for any marked, unreserved, targetable patient. That
-    -- is the intended behaviour for an interrupted nurse, and unassignCall asking
-    -- her to look for another call is what makes it happen promptly.
-    self.world.dispatcher:dropFromQueue(patient, call.key)
+    -- and creates a fresh call for any marked, unreserved, targetable patient. So
+    -- the nurse does eventually get another one, but only via a later
+    -- answerCall -- callNurseForVaccination parks the call rather than staffing it.
+    local dispatcher = self.world.dispatcher
+    -- Only a pickup makes the re-answer harmful. unassignCall asks the nurse
+    -- to answer a call, and Humanoid:setNextAction steps over a must_happen action
+    -- at the head of the queue by marking it todo_interrupt and dispatching its
+    -- handler. PickupAction must_happen, and action_pickup_interrupt finishes with
+    -- finishAction, so offering her more work dropped her straight back down and
+    -- the player could not reposition her. She is already being repositioned, so
+    -- leave her to it; she is picked up or put down within a few ticks.
+    --
+    -- The test must be on the action, not on must_happen: every started walk
+    -- must_happen, and this is reached from the walk's own interrupt handler, so
+    -- the head is a must_happen walk on every ordinary interruption too. Guarding
+    -- on must_happen alone suppressed the re-answer always, leaving the nurse idle
+    -- until she happened to finish a meander.
+    --
+    -- Not stranding her even then: markedPatientsCallForVaccination recreates the
+    -- call next tick, and the pickup ends in a MeanderAction, which looks for work.
+    local head = nurse.action_queue and nurse.action_queue[1]
+    if head and head.name == "pickup" then
+      -- Unassign first, so dropFromQueue finds nothing left to unassign itself.
+      -- Reached through the dispatcher instance rather than a local alias of the
+      -- class: World:new requires epidemic before calls_dispatcher, so a
+      -- load-time _G["CallsDispatcher"] would still be nil here. An instance's
+      -- metatable __index is the class table, so this finds the static.
+      dispatcher.unassignCall(call, false)
+    end
+    dispatcher:dropFromQueue(patient, call.key)
   end
 end
 
