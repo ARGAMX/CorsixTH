@@ -268,3 +268,136 @@ describe("CallsDispatcher.verifyStaffForVaccination:", function()
     assert.is_false(CallsDispatcher.verifyStaffForVaccination(patient, nurse))
   end)
 end)
+--[[ Both priority functions are scored on path distance, so a nurse went to
+  whichever room or patient happened to be closer, and a marked patient was only
+  vaccinated when no room was nearer. The original game does the opposite: with
+  marked patients waiting, nurses vaccinate them in the corridors first. ]]
+describe("CallsDispatcher vaccination call priority:", function()
+
+  --! A nurse at |nurse_at| with the given fatigue, in the world at |world|.
+  local function makeNurseAt(world, nurse_at, fatigue, in_room)
+    return setmetatable({
+      tile_x = nurse_at[1],
+      tile_y = nurse_at[2],
+      fatigue = fatigue or 0,
+      world = world,
+      getAttribute = function(self, name)
+        return name == "fatigue" and self.fatigue or 0
+      end,
+      getRoom = function()
+        return in_room
+      end,
+    }, {__index = _G["Nurse"]})
+  end
+
+  --! A patient the nurse is |patient_dist| away from along the corridor.
+  local function makePatientAt(world, patient_at)
+    return {tile_x = patient_at[1], tile_y = patient_at[2], world = world}
+  end
+
+  --! A room the nurse is |room_dist| away from, with |queue_size| waiting.
+  local function makeRoomAt(world, room_at, queue_size, emergency, attribute)
+    return {
+      getEntranceXY = function()
+        return room_at[1], room_at[2]
+      end,
+      door = {queue = {
+        reportedSize = function()
+          return queue_size
+        end,
+        hasEmergencyPatient = function()
+          return emergency or false
+        end,
+      }},
+      world = world,
+      attribute = attribute,
+    }
+  end
+
+  -- Distances keyed "x,y", so the nurse's own position can be a neighbour of
+  -- either the room or the patient.
+  local function corridorWorld(distances)
+    return {getPathDistance = function(_, x1, y1, x2, y2)
+      return distances[x2 .. "," .. y2]
+    end}
+  end
+
+  it("beats an ordinary room even when the room is closer", function()
+    -- Nurse at (1,1). Room one step away, patient four steps away. Before the
+    -- bias the room won on distance; the original sends her to the patient.
+    local world = corridorWorld({["2,1"] = 1, ["5,1"] = 4})
+    local nurse = makeNurseAt(world, {1, 1})
+    local patient = makePatientAt(world, {5, 1})
+    local room = makeRoomAt(world, {2, 1}, 2)
+
+    local vaccinate = CallsDispatcher.getPriorityForVaccination(patient, nurse)
+    local go_to_room = CallsDispatcher.getPriorityForRoom(room, "Doctor", nurse)
+
+    assert.is_true(vaccinate < go_to_room)
+  end)
+
+  it("beats a room with a long queue and a very tired nurse", function()
+    -- The largest discount an ordinary room can give: 10 waiting (50), a nurse at
+    -- fatigue 1 (-40) who is wandering (-50), against a distant patient.
+    local world = corridorWorld({["2,1"] = 1, ["21,1"] = 20})
+    local nurse = makeNurseAt(world, {1, 1}, 1, nil)
+    local patient = makePatientAt(world, {21, 1})
+    local room = makeRoomAt(world, {2, 1}, 10)
+
+    local vaccinate = CallsDispatcher.getPriorityForVaccination(patient, nurse)
+    local go_to_room = CallsDispatcher.getPriorityForRoom(room, "Doctor", nurse)
+
+    assert.is_true(vaccinate < go_to_room)
+  end)
+
+  it("still loses to a room with an emergency patient waiting", function()
+    -- Option B, agreed with the developer: a marked patient must not make a
+    -- nurse walk past an emergency. hasEmergencyPatient gives -200000.
+    local world = corridorWorld({["2,1"] = 1, ["21,1"] = 20})
+    local nurse = makeNurseAt(world, {1, 1}, 1, nil)
+    local patient = makePatientAt(world, {21, 1})
+    local room = makeRoomAt(world, {2, 1}, 1, true)
+
+    local vaccinate = CallsDispatcher.getPriorityForVaccination(patient, nurse)
+    local go_to_room = CallsDispatcher.getPriorityForRoom(room, "Doctor", nurse)
+
+    assert.is_true(go_to_room < vaccinate)
+  end)
+
+  it("still loses to a room needing a Researcher, Psychiatrist or Surgeon", function()
+    -- Those rooms take -100000, so a specialist-only room is not starved either.
+    local world = corridorWorld({["2,1"] = 1, ["21,1"] = 20})
+    local nurse = makeNurseAt(world, {1, 1}, 1, nil)
+    local patient = makePatientAt(world, {21, 1})
+    local room = makeRoomAt(world, {2, 1}, 1, false, "Researcher")
+
+    local vaccinate = CallsDispatcher.getPriorityForVaccination(patient, nurse)
+    local go_to_room = CallsDispatcher.getPriorityForRoom(room, "Researcher", nurse)
+
+    assert.is_true(go_to_room < vaccinate)
+  end)
+
+  it("still prefers the nearer of two marked patients", function()
+    -- The bias must not flatten the existing "closest nurse/patient" preference.
+    local world = corridorWorld({["3,1"] = 2, ["9,1"] = 8})
+    local nurse = makeNurseAt(world, {1, 1})
+    local near = makePatientAt(world, {3, 1})
+    local far = makePatientAt(world, {9, 1})
+
+    assert.is_true(
+      CallsDispatcher.getPriorityForVaccination(near, nurse)
+        < CallsDispatcher.getPriorityForVaccination(far, nurse))
+  end)
+
+  it("still penalises a nurse who cannot reach the patient", function()
+    -- nil_penalty must still be able to lose to a reachable patient.
+    local world = corridorWorld({["3,1"] = 2})
+    local nurse = makeNurseAt(world, {1, 1})
+    local reachable = makePatientAt(world, {3, 1})
+    local unreachable = makePatientAt(world, {50, 1})
+
+    assert.is_true(
+      CallsDispatcher.getPriorityForVaccination(reachable, nurse)
+        < CallsDispatcher.getPriorityForVaccination(unreachable, nurse))
+  end)
+end)

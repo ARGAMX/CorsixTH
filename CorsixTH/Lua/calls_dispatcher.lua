@@ -225,7 +225,21 @@ function CallsDispatcher.getPriorityForVaccination(patient, nurse)
   --Lower the priority "score" the more urgent it is
   --The closest nurse to the patient has the highest priority for vaccination
   --Any nurse who cannot reach the paitient suffers a priority penalty
-  local score = 0
+  --
+  --Both this and getPriorityForRoom are scored on path distance, so without a
+  --bias the nearest room always wins and a marked patient is only vaccinated
+  --when no room happens to be closer. In the original game a nurse with marked
+  --patients waiting goes to them first and leaves the rooms, so bias in favour
+  --of vaccination.
+  --
+  --The bias is 10000 because that sits above every ordinary room adjustment and
+  --below the ones meant to trump anything:
+  --  * an ordinary room scores at worst -(5 * queue length) - (40 * fatigue) - 50,
+  --    which is bounded by -40 as fatigue is a 0..1 fraction, so well under 10000;
+  --  * hasEmergencyPatient gives -200000, and a room needing a Researcher,
+  --    Psychiatrist or Surgeon gives -100000. Both still win, so a marked patient
+  --    does not make a nurse walk past an emergency or a specialist-only room.
+  local score = -10000
   local nil_penalty = 10000
   local x, y = patient.tile_x, patient.tile_y
 
