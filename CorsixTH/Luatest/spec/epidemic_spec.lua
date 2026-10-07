@@ -36,10 +36,15 @@ require("humanoid_actions.vaccinate")
 require("entities.humanoids.patient")
 require("entities.humanoids.staff")
 require("entities.humanoids.staff.nurse")
+-- Needed because dropping an assigned call makes the nurse look for another one,
+-- which constructs an AnswerCallAction.
+require("humanoid_actions.answer_call")
+require("calls_dispatcher")
 require("epidemic")
 
 local Epidemic = _G["Epidemic"]
 local Nurse = _G["Nurse"]
+local CallsDispatcher = _G["CallsDispatcher"]
 local Patient = _G["Patient"]
 local VaccinateAction = _G["VaccinateAction"]
 local WalkAction = _G["WalkAction"]
@@ -643,5 +648,135 @@ describe("the walk's tile-step callback:", function()
     callback(nurse)
 
     assert.equals(0, truncated())
+  end)
+end)
+
+--[[ Nothing tested this before. interruptVaccinationActions cleared call.assigned
+  and nurse.on_call by hand and left the call in the dispatcher's queue, so the
+  call looked free to findSuitableStaff and could be handed to a second nurse
+  while the first was still walking to the patient. It also left nurse.on_call
+  pointing at nothing, and CallsDispatcher.unassignCall asserts on_call == call.
+
+  These use a real CallsDispatcher rather than a stub, because the defect was in
+  the interaction with the queue: a stub that only recorded the call would pass
+  while the call was still sitting in it. ]]
+describe("Epidemic:interruptVaccinationActions:", function()
+  --! A nurse that satisfies the `class.is(nurse, Nurse)` assertion at the top of
+  --! interruptVaccinationActions. makeNurse returns a bare table, and class.is
+  --! walks the __index chain, so the class goes on as the metatable index.
+  local function makeRealNurse(x, y)
+    return setmetatable(makeNurse(x, y), {__index = Nurse})
+  end
+
+  local function makeQueuedCall(patient, nurse)
+    -- The shape callNurseForVaccination builds, keyed by patient so at most one
+    -- vaccination call per patient exists.
+    local call = {
+      object = patient,
+      key = "vaccinate",
+      dispatcher = nil,
+      assigned = nurse,
+      dropped = nil,
+      verification = function() return false end,
+      priority = function() return 0 end,
+      execute = function() end,
+    }
+    local dispatcher = CallsDispatcher({})
+    -- findSuitableStaff scans world.entities for a Staff member when the call is
+    -- not dropped, which is exactly the path the old code fell into. With the
+    -- fix the call is dropped and this is never reached.
+    -- Populated per-test with candidate nurses by the findSuitableStaff test.
+    dispatcher.world = {entities = {}}
+    call.dispatcher = dispatcher
+    dispatcher.call_queue[patient] = {vaccinate = call}
+    return call, dispatcher
+  end
+
+  it("removes the call from the dispatcher's queue", function()
+    local patient = makeWalkingPatient(1, 1)
+    local nurse = makeRealNurse(2, 1)
+    local call, dispatcher = makeQueuedCall(patient, nurse)
+    nurse.on_call = call
+    local epidemic = makeEpidemic({dispatcher = dispatcher})
+
+    epidemic:interruptVaccinationActions(nurse)
+
+    -- This is the regression: the call used to stay in call_queue, which is what
+    -- let findSuitableStaff hand it to a second nurse. dropFromQueue clears the
+    -- keyed entry and leaves an empty table for the patient, not a nil one.
+    assert.is_nil(dispatcher.call_queue[patient]["vaccinate"])
+    assert.is_true(call.dropped)
+  end)
+
+  it("unreserves the patient so the call can be recreated", function()
+    local patient = makeWalkingPatient(1, 1)
+    patient.reserved_for = "sentinel"
+    local nurse = makeRealNurse(2, 1)
+    local call, dispatcher = makeQueuedCall(patient, nurse)
+    nurse.on_call = call
+    local epidemic = makeEpidemic({dispatcher = dispatcher})
+
+    epidemic:interruptVaccinationActions(nurse)
+
+    -- Epidemic:markedPatientsCallForVaccination keys on reserved_for, so this is
+    -- what lets a fresh call be made for a patient who still needs vaccinating.
+    assert.is_nil(patient.reserved_for)
+  end)
+
+  it("leaves nurse.on_call consistent, so a later unassign cannot assert", function()
+    local patient = makeWalkingPatient(1, 1)
+    local nurse = makeRealNurse(2, 1)
+    local call, dispatcher = makeQueuedCall(patient, nurse)
+    nurse.on_call = call
+    local epidemic = makeEpidemic({dispatcher = dispatcher})
+
+    epidemic:interruptVaccinationActions(nurse)
+
+    assert.is_nil(nurse.on_call)
+    -- unassignCall asserts this pairing, so on_call and assigned must be cleared
+    -- together. With the old hand-clearing the call stayed queued with assigned
+    -- already nil, so a second nurse could be given it while nurse.on_call still
+    -- pointed at the call, and a later unassign of that call would assert.
+    assert.is_nil(call.assigned)
+    -- Nothing may reach unassignCall for it again, because assigned is now nil.
+    -- Asserting that is the point; calling it would itself be the assert.
+    assert.has_no.errors(function()
+      dispatcher:dropFromQueue(patient, "vaccinate")
+    end)
+  end)
+
+  it("marks the call dropped so findSuitableStaff will not re-hand it out", function()
+    -- The precise mechanism of the bug, tested directly. findSuitableStaff
+    -- returns early only for a dropped call, so with the old hand-clearing the
+    -- call stayed queued, not dropped, and still looked assignable.
+    local patient = makeWalkingPatient(1, 1)
+    local nurse = makeRealNurse(2, 1)
+    local call, dispatcher = makeQueuedCall(patient, nurse)
+    nurse.on_call = call
+    local epidemic = makeEpidemic({dispatcher = dispatcher})
+    local reassigned = 0
+    call.execute = function() reassigned = reassigned + 1 end
+    -- A second nurse who would happily take this call on. With the old code she
+    -- is found by findSuitableStaff because the call was never marked dropped.
+    local second_nurse = makeRealNurse(3, 1)
+    dispatcher.world.entities = {second_nurse}
+    -- Acceptable to her, so findSuitableStaff would pick her if it got that far.
+    call.verification = function() return true end
+
+    epidemic:interruptVaccinationActions(nurse)
+    dispatcher:findSuitableStaff(call)
+
+    -- With the old code call.dropped was never set, so this reassigned the
+    -- interrupted patient's call to a second nurse.
+    assert.equals(0, reassigned)
+  end)
+
+  it("does nothing when the nurse is not on a call", function()
+    local nurse = makeRealNurse(2, 1)
+    local epidemic = makeEpidemic({dispatcher = CallsDispatcher()})
+
+    assert.has_no.errors(function()
+      epidemic:interruptVaccinationActions(nurse)
+    end)
   end)
 end)

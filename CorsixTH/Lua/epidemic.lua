@@ -810,9 +810,20 @@ function Epidemic:interruptVaccinationActions(nurse)
     if patient and patient.vaccination_candidate and not patient.vaccinated then
       patient:removeVaccinationCandidateStatus()
     end
-    call.object.reserved_for = nil
-    call.assigned = nil
-    nurse.on_call = nil
+    patient.reserved_for = nil
+    -- Go through the dispatcher rather than clearing the fields by hand. Hand
+    -- clearing left the call in the queue with assigned already nil, so it looked
+    -- free to findSuitableStaff and could be handed to a second nurse while this
+    -- one was still walking to the patient. That also left nurse.on_call pointing
+    -- at nothing, and CallsDispatcher.unassignCall asserts on_call == call, so any
+    -- later unassign of that call would trip the assert.
+    --
+    -- Dropping the call does not stop it being recreated: this clears
+    -- reserved_for, and Epidemic:markedPatientsCallForVaccination runs every tick
+    -- and creates a fresh call for any marked, unreserved, targetable patient. That
+    -- is the intended behaviour for an interrupted nurse, and unassignCall asking
+    -- her to look for another call is what makes it happen promptly.
+    self.world.dispatcher:dropFromQueue(patient, call.key)
   end
 end
 
