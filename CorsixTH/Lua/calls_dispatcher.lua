@@ -412,9 +412,16 @@ end
 --   the job is finished.
 -- A interrupt handler could be supplied if special handling is needed.
 -- If not, the default would be reinsert the call into the queue
-function CallsDispatcher.queueCallCheckpointAction(humanoid, interrupt_handler)
+--! Add a call checkpoint action to the front of a humanoid's action queue
+--!param humanoid (Humanoid) the staff member performing the call
+--!param interrupt_handler (function) handler for the action being removed
+--!param call (Call) the call to complete, or nil to read humanoid.on_call
+function CallsDispatcher.queueCallCheckpointAction(humanoid, interrupt_handler, call)
   interrupt_handler = interrupt_handler or CallsDispatcher.actionInterruptHandler
-  return humanoid:queueAction(CallCheckPointAction(humanoid.on_call, interrupt_handler))
+  if call == nil then
+    call = humanoid.on_call
+  end
+  return humanoid:queueAction(CallCheckPointAction(call, interrupt_handler))
 end
 
 -- Default checkpoint interrupt handler
@@ -550,12 +557,24 @@ function CallsDispatcher.sendStaffToRoom(room, staff)
     CallsDispatcher.queueCallCheckpointAction(staff, CallsDispatcher.staffActionInterruptHandler)
     room:onHumanoidEnter(staff)
   else
-    -- Queue the checkpoint before replacing the current action. setNextAction
-    -- runs the on_remove handler of the actions it displaces, and if that is a
-    -- checkpoint using the default handler it clears staff.on_call, which would
-    -- leave the checkpoint queued here with no call at all.
-    CallsDispatcher.queueCallCheckpointAction(staff, CallsDispatcher.staffActionInterruptHandler)
+    -- Read the call before replacing the current action. setNextAction runs the
+    -- on_remove handler of the actions it displaces, and if one of those is a
+    -- checkpoint using the default handler it clears staff.on_call. Capturing the
+    -- call here is what stops the checkpoint queued below carrying no call.
+    --
+    -- The checkpoint is still queued after setNextAction, as it always was. Queue
+    -- order matters: queueAction appends, setNextAction replaces the first slot
+    -- that is not must_happen and removes everything after it, and a checkpoint
+    -- only becomes must_happen once it starts. So a checkpoint queued before
+    -- setNextAction is removed by it, which runs staffActionInterruptHandler and
+    -- leaves the call in the queue unassigned. The call is not dropped, so it is
+    -- still there for the next idle doctor to find in answerCall, who then walks to
+    -- the same room, and every idle doctor after that does the same. That is the
+    -- crowd of free doctors converging on a room that needed one.
+    local call = staff.on_call
     staff:setNextAction(room:createEnterAction(staff))
+    CallsDispatcher.queueCallCheckpointAction(staff,
+        CallsDispatcher.staffActionInterruptHandler, call)
   end
   staff:setDynamicInfoText(_S.dynamic_info.staff.actions.heading_for:format(room.room_info.name))
 end
