@@ -188,6 +188,15 @@ function CallsDispatcher.verifyStaffForVaccination(patient, staff)
     return false
   end
 
+  -- The patient may no longer need vaccinating. A call is dropped once the
+  -- nurse reports it done, but a nurse interrupted before reaching that point,
+  -- such as by being picked up and put down again, leaves the call in the
+  -- queue. Without this check the call is answered by whichever nurse next
+  -- wanders past, and the patient is vaccinated a second time.
+  if not patient.marked_for_vaccination or patient.vaccinated then
+    return false
+  end
+
   -- Test proximity of staff and patient.
   local px,py = patient.tile_x, patient.tile_y
   local nx,ny = staff.tile_x, staff.tile_y
@@ -410,7 +419,9 @@ end
 -- Default checkpoint interrupt handler
 -- Reset the assigned status, and find an replacement staff
 function CallsDispatcher.actionInterruptHandler(action, humanoid)
-  if action.call.assigned == humanoid then
+  -- A checkpoint action may carry no call, in which case there is nothing to
+  -- unassign. @see CallCheckPointAction
+  if action.call and action.call.assigned == humanoid then
     action.call.assigned = nil
     humanoid.on_call = nil
     humanoid.world.dispatcher:findSuitableStaff(action.call)
@@ -419,7 +430,9 @@ end
 
 --! Called when a call is completed successfully.
 function CallsDispatcher.onCheckpointCompleted(call)
-  if not call.dropped and call.assigned then
+  -- A checkpoint action is allowed to carry no call, see CallCheckPointAction,
+  -- so a nil call means there is nothing to complete.
+  if call and not call.dropped and call.assigned then
     if debug_enabled then CallsDispatcher.dumpCall(call, "completed") end
     call.assigned.on_call = nil
     call.assigned = nil
@@ -536,14 +549,20 @@ function CallsDispatcher.sendStaffToRoom(room, staff)
     CallsDispatcher.queueCallCheckpointAction(staff, CallsDispatcher.staffActionInterruptHandler)
     room:onHumanoidEnter(staff)
   else
-    staff:setNextAction(room:createEnterAction(staff))
+    -- Queue the checkpoint before replacing the current action. setNextAction
+    -- runs the on_remove handler of the actions it displaces, and if that is a
+    -- checkpoint using the default handler it clears staff.on_call, which would
+    -- leave the checkpoint queued here with no call at all.
     CallsDispatcher.queueCallCheckpointAction(staff, CallsDispatcher.staffActionInterruptHandler)
+    staff:setNextAction(room:createEnterAction(staff))
   end
   staff:setDynamicInfoText(_S.dynamic_info.staff.actions.heading_for:format(room.room_info.name))
 end
 
 function CallsDispatcher.staffActionInterruptHandler(action, humanoid)
-  if action.call.assigned == humanoid then
+  -- A checkpoint action may carry no call, in which case there is nothing to
+  -- unassign. @see CallCheckPointAction
+  if action.call and action.call.assigned == humanoid then
     action.call.assigned = nil
     humanoid.on_call = nil
     if not action.call.dropped then
