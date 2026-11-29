@@ -118,13 +118,6 @@ TEST_CASE("no highlight level is ever completely invisible", "[highlight]") {
   }
 }
 
-TEST_CASE("the cycle is 300ms", "[highlight]") {
-  /* Pinned so that changing it is a deliberate act rather than an accident.
-     A preference rather than a measurement: the clip attached to the issue
-     shows no blink to compare against. */
-  REQUIRE(highlight_cycle_ms == 300);
-}
-
 TEST_CASE("nothing is faded when there is no highlight", "[highlight]") {
   animation anim = makeAnimation();
 

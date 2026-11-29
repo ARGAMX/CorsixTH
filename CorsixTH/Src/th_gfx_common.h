@@ -48,13 +48,9 @@ enum class animation_effect {
 enum class highlight_mode {
   //! Not highlighted.
   none,
-  /*! Steps down through both alpha transparencies: fully drawn, then 50%, then
-     75%. Three states per cycle, so it reads as a fade rather than a blink.
-
-      Never fully invisible: an earlier version used a do-not-draw step at the
-     top of the ladder, but that was dropped in favour of keeping the sprite on
-     screen at some opacity throughout. A second, two-state mode was also
-     removed: the fade is the intended look. */
+  /*! Steps down through both alpha transparencies: fully drawn, then 75%, then
+      50%. Never fully invisible. Three states per cycle, so it reads as a fade
+      rather than a blink. */
   fade,
 };
 
